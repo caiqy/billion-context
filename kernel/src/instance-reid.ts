@@ -111,11 +111,16 @@ export function remintCoveredLiveIdsWithBindings(
     return { messages, bindings: undefined };
   }
   // Pre-feature persisted state has no prior-pass snapshot: fall back to
-  // renumber-nothing (0.0.95 semantics) for this one pass. The snapshot is
-  // written below in processTurn, so the next pass discriminates correctly.
-  if (!state.lastPassIds) return { messages, bindings: undefined };
-  const prior = new Set(state.lastPassIds);
-  const priorBases = new Set(state.lastPassIds.map(baseIdOf));
+  // renumber-nothing (0.0.95 semantics) for this one pass UNLESS persisted
+  // remintBindings exist (e.g. cold restart / egress-on where lastPassIds was
+  // trimmed) — in that case replay established bindings in Pass A while still
+  // withholding fresh un-bound remints in Pass B.
+  const hasPriorPass = state.lastPassIds !== undefined;
+  if (!hasPriorPass && !hasAnyPrevBinding) {
+    return { messages, bindings: undefined };
+  }
+  const prior = new Set(state.lastPassIds ?? []);
+  const priorBases = new Set((state.lastPassIds ?? []).map(baseIdOf));
 
   const groups = new Map<string, number[]>();
   for (let i = 0; i < messages.length; i++) {
@@ -225,6 +230,7 @@ export function remintCoveredLiveIdsWithBindings(
       const rawBase = baseIdOf(id);
       const displacedByBinding = usedTargets.has(rawBase);
       if (!displacedByBinding) {
+        if (!hasPriorPass) continue;
         const exactCovered = coveredBases.has(rawBase);
         const exactCoveredInactive = inactiveBases.has(rawBase);
         // Only a genuinely new instance is renumbered: its exact id is claimed

@@ -340,4 +340,84 @@ describe("issue #8135: remint persistence across turns & prune signed-lead backs
     assert.ok(prunedReverse.some((m) => m.id === HASH_A));
     assert.ok(!prunedReverse.some((m) => m.id === HASH_B));
   });
+
+  it("cold restart without lastPassIds preserves persisted remintBindings without over-reminting unbound echoes", () => {
+    const core = createCore();
+    const state = createInitialState();
+    state.blocks.push(activeBlock("b1", [HASH_A, HASH_C]));
+    state.lastPassIds = [USER0];
+
+    const turnN = core.processTurn({
+      messages: [
+        user(USER0, "open"),
+        signedCall(HASH_A, "c1", 17, "SIG-RESTART"),
+        unsignedCall(HASH_B, "c2", 17),
+        toolResult(HASH_R1, "c1", 18),
+        toolResult(HASH_R2, "c2", 18),
+      ],
+      state,
+      config: defaultConfig(200_000),
+      tokenCount: 5000,
+    });
+    assert.equal(turnN.state.remintBindings?.[HASH_A], `${HASH_A}_1`);
+
+    // Simulate cold restart where lastPassIds was trimmed by storage (undefined)
+    // while remintBindings survived in kstate residual.
+    const restartedState = { ...turnN.state, lastPassIds: undefined };
+    const afterRestart = core.processTurn({
+      messages: [
+        user(USER0, "open"),
+        user(HASH_C, "folded-echo"),
+        signedCall(HASH_A, "c1", 17, "SIG-RESTART"),
+        unsignedCall(HASH_B, "c2", 17),
+        toolResult(HASH_R1, "c1", 18),
+        toolResult(HASH_R2, "c2", 18),
+      ],
+      state: restartedState,
+      config: defaultConfig(200_000),
+      tokenCount: 5500,
+    });
+    assert.equal(
+      afterRestart.state.remintBindings?.[HASH_A],
+      `${HASH_A}_1`,
+      "established binding must survive cold restart without lastPassIds",
+    );
+    assert.ok(
+      afterRestart.messages.some((m) => m.id === `${HASH_A}_1`),
+      "bound signed lead must survive first post-restart turn",
+    );
+    assert.ok(
+      !afterRestart.messages.some((m) => m.id === `${HASH_C}_1`),
+      "unbound folded echo must NOT be reminted when lastPassIds is absent",
+    );
+  });
+
+  it("prune backstop also protects a covered signed thought/text part when an unsigned same-wireIndex call survives", () => {
+    const THOUGHT_ID = "h_eeeeeeeeeeeeeeee";
+    const state = createInitialState();
+    state.blocks.push(activeBlock("b1", [THOUGHT_ID]));
+
+    const signedThought: BiliMessage = {
+      id: THOUGHT_ID,
+      role: "assistant",
+      contentType: "reasoning",
+      text: "planning",
+      wireIndex: 17,
+      googleThoughtSignature: "SIG-THOUGHT",
+      rawGoogleParts: [{ thought: true, text: "planning", thoughtSignature: "SIG-THOUGHT" }],
+    };
+    const messages: CoreMessage[] = [
+      user(USER0, "open"),
+      signedThought,
+      unsignedCall(HASH_B, "c2", 17),
+      toolResult(HASH_R2, "c2", 18),
+    ];
+
+    const pruned = prune(messages, state);
+    assert.ok(
+      pruned.some((m) => m.id === THOUGHT_ID),
+      "covered signed thought part must be kept when an unsigned same-wireIndex call survives",
+    );
+    assert.ok(pruned.some((m) => m.id === HASH_B));
+  });
 });

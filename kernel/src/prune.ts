@@ -479,11 +479,12 @@ function hasGoogleThoughtSignature(m: CoreMessage): boolean {
   return false;
 }
 
-/** #8135 protocol backstop: pre-scan assistant tool-calls grouped by wireIndex.
- *  If a wireIndex has a covered thoughtSignature-bearing tool-call AND a
- *  surviving unsigned tool-call (with no other surviving signed part in that
- *  wireIndex), keep all tool-calls in that wireIndex together with their paired
- *  tool-results so Gemini never receives an unsigned leading functionCall. */
+/** #8135 protocol backstop: pre-scan assistant cores grouped by wireIndex.
+ *  If a wireIndex has a covered thoughtSignature-bearing part (thought, text,
+ *  or lead tool-call) AND a surviving unsigned tool-call (with no other
+ *  surviving signed part in that wireIndex), keep the dropped signed part(s)
+ *  and all tool-calls in that wireIndex together with their paired tool-results
+ *  so Gemini never receives an unsigned leading functionCall. */
 function collectProtectedSignedBatchIndices(
   messages: CoreMessage[],
   coveredBases: Set<string>,
@@ -495,9 +496,10 @@ function collectProtectedSignedBatchIndices(
   const groups = new Map<
     number,
     {
-      hasDroppedSignedCall: boolean;
+      hasDroppedSignedPart: boolean;
       hasSurvivingSignedPart: boolean;
       hasSurvivingUnsignedCall: boolean;
+      droppedSignedIndices: number[];
       callIndices: number[];
     }
   >();
@@ -517,18 +519,25 @@ function collectProtectedSignedBatchIndices(
     let g = groups.get(wi);
     if (!g) {
       g = {
-        hasDroppedSignedCall: false,
+        hasDroppedSignedPart: false,
         hasSurvivingSignedPart: false,
         hasSurvivingUnsignedCall: false,
+        droppedSignedIndices: [],
         callIndices: [],
       };
       groups.set(wi, g);
     }
-    if (!willDrop && signed) g.hasSurvivingSignedPart = true;
+    if (signed) {
+      if (willDrop) {
+        g.hasDroppedSignedPart = true;
+        g.droppedSignedIndices.push(i);
+      } else {
+        g.hasSurvivingSignedPart = true;
+      }
+    }
     if (m.contentType === "tool-call") {
       g.callIndices.push(i);
-      if (willDrop && signed) g.hasDroppedSignedCall = true;
-      else if (!willDrop && !signed) g.hasSurvivingUnsignedCall = true;
+      if (!willDrop && !signed) g.hasSurvivingUnsignedCall = true;
     }
   }
 
@@ -536,10 +545,13 @@ function collectProtectedSignedBatchIndices(
   const protectedCallIds = new Set<string>();
   for (const g of groups.values()) {
     if (
-      g.hasDroppedSignedCall &&
+      g.hasDroppedSignedPart &&
       g.hasSurvivingUnsignedCall &&
       !g.hasSurvivingSignedPart
     ) {
+      for (const idx of g.droppedSignedIndices) {
+        keepIndices.add(idx);
+      }
       for (const idx of g.callIndices) {
         keepIndices.add(idx);
         const callId = messages[idx]!.toolCallId;
