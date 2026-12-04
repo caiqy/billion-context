@@ -4,6 +4,77 @@
 >
 > **How to read this:** the rules and invariants below are loaded every session and are the operative contract. Long procedures, file listings, and test/release/git mechanics live in [`reference/`](reference/) and are **not** auto-loaded — follow the inline `→ reference/…` pointers when you hit that task; don't guess at a procedure, open the file. The Key Design Decisions (KDD) below carry each entry's **operative consequence**; the full mechanism text (Tier B entries) lives verbatim in [reference/design-decisions.md](reference/design-decisions.md) — KDD numbering is stable and public, the ledger there is append-only.
 
+## 0. Fork 维护策略（`gemini-stable` · Gemini / Antigravity 稳定分支）
+
+> 本节位于文档顶部（前 24KB 必加载区），用于约束本个人 Fork（`caiqy/billion-context`）跟进官方 `ranxianglei/billion-context` 的日常维护与合并决策。涉及仓库自身架构与代码规范时，仍须遵守下文官方开发规范。
+
+### 0.1 仓库与分支拓扑
+
+| 名称 | 目标 / 定位 | 规则 |
+|---|---|---|
+| `origin` | `https://github.com/caiqy/billion-context.git` | 个人 Fork（fetch / push） |
+| `upstream` | `https://github.com/ranxianglei/billion-context.git` | 官方上游（仅 fetch；push 已设为 `DISABLED` 防误推） |
+| `master` | 官方镜像分支 | 严格与 `upstream/master` `--ff-only` 同步，**绝不提交任何本地自定义改动** |
+| `gemini-stable` | 独立长期维护分支 | 基于 `upstream/master` 维护 **Antigravity / Google `v1internal` / Gemini 3–4** 稳定可用补丁 |
+
+### 0.2 合并官方代码的核心裁决原则（官方优先 / Upstream-First）
+
+1. **官方修复覆盖本地方案时，一律采用官方实现并丢弃对应的本地补丁**：
+   - 只要官方 `upstream/master` 合入了同一 PR，或以不同实现解决了同一根因 Issue，**必须采用官方代码、移除本地重复实现**，严禁强行保留双份逻辑或用本地方案覆盖官方修复。
+   - 若官方已修主干但遗漏了本地方案曾加固的独立边界（例如冷重启保留绑定、带签名 `thought`/`text` 锚点、工具密集型 `checkpoint` 计费等），先以官方实现为基准，再仅保留尚未被官方覆盖的最小增量与回归测试。
+   - 若某本地补丁对应的上游 PR 被官方以架构替换或设计否决关闭，跟随官方新方向重新评估，不盲目续命过时补丁。
+2. **一修复一线性 Commit**：`gemini-stable` 上每项独立修复保持独立 commit，跟进官方时使用 `git rebase`（先核销/丢弃已被官方覆盖的 commit），保持与 `upstream/master` 的差异最小、可审计。
+3. **版本与锁文件纪律**：
+   - 根目录 `package.json` 的 `"version"` 始终跟随官方 `master`，不在维护分支私自改动。
+   - 只要 `gemini-stable` 仍携带 `kernel/src/**` 本地改动，在分支末尾维护一个独立的 `chore(kernel): bump acp-kernel ...` commit（基于最新 `upstream/master` 的 `kernel/package.json` 版本 `+1` 并同步 `kernel/package-lock.json` 与 `package-lock.json`）；当所有本地 kernel 补丁都被官方覆盖清空后，同步删除该 bump commit。
+
+### 0.3 当前本地补丁退役台账（同步上游时逐条核销）
+
+| 本地补丁主题 | 追踪的上游 PR / Issue | 主要涉及文件 | 退役条件（满足即 drop，采用官方） |
+|---|---|---|---|
+| Gemini `thoughtSignature` 纳入 turn-integrity INV1 锚点 | PR `#7915`（Issue `#7913` / `#7977`） | `kernel/src/turn-integrity.ts`, `kernel/src/unit-projection.ts` | 官方合入 `#7915`/`#7914` 或等效 turn-integrity 签名锚点修复 |
+| 重建 Google model content 首个 `functionCall` 兜底签名 + `WC-027` | PR `#6888`（Issue `#7251`） | `kernel/src/wire/google.ts`, `tests/wire-contract*.ts` | 官方合入 `#6888` 或等效 wire 出口兜底签名 |
+| `lastPassIds` / `remintBindings` 持久化 + `prune` 签名批 backstop（含冷重启与 signed `thought`/`text` 加固） | Issue `#8135` / `#8137` | `kernel/src/instance-reid.ts`, `compress.ts`, `prune.ts`, `sync.ts`, `types.ts`, `pipeline.ts`, `src/state-hydration.ts`, `src/storage/egress-block.ts` | 官方合入 `#8135` 修复（核对冷重启无 `lastPassIds` 与 signed `thought`/`text` 边界，覆盖即全量退役） |
+| `-xhigh` 后缀、Gemini-4 / CloudCode 1M 窗口识别与 `v1internal` `continuationToken` 续传重放 | PR `#7576`, PR `#6969`（Issue `#7860` / `#6963`） | `src/registry.ts`, `src/config.ts`, `src/v1internal.ts`, `src/session.ts`, `src/server/handle.ts`, `src/server/relay.ts` | 官方分别合入窗口识别或续传重放后按项退役 |
+| `v1internal` 顶层 `error` 帧透传 & thinking 剥离重试收紧至 HTTP 400 | PR `#6966`（Issue `#6964`） | `src/v1internal.ts`, `src/loop/core.ts` | 官方合入 `#6966` 或等效修复 |
+| `v1internal` 将 `custom_agent` 纳入主循环管理 | PR `#8186`（Issue `#8184`） | `src/v1internal.ts` | 官方合入 `#8186` |
+| 带签名普通文本回归测试套件 | PR `#6859`（Issue `#6842`） | `tests/issue6842-google-signed-ordinary-text.test.ts` | 官方合入 `#6859` |
+| `v1internal` 后台 `checkpoint` 超窗截断（含本地工具密集型 part 计费修复） | PR `#6586`（Issue `#6457`） | `src/v1internal.ts`, `src/server/handle.ts` | 官方合入 `#6586` 或等效侧请求保护（核对 `functionCall`/`functionResponse` 计费，覆盖即退役） |
+| 内核本地版本同步 | — | `kernel/package.json`, `kernel/package-lock.json`, `package-lock.json` | 当上述所有 `kernel/src/**` 本地补丁均已退役时同步移除 |
+
+> 每次跟进官方后，必须同步更新上表，删除已退役条目，并记录新引入的本地临时补丁。
+
+### 0.4 跟进官方与本地生效标准流程（SOP）
+
+1. **只拉取官方 `master`（避开上游大量临时分支）并更新镜像**：
+   ```powershell
+   git fetch upstream master
+   git checkout master
+   git merge --ff-only upstream/master
+   git push origin master
+   ```
+2. **比对上游新提交与上表台账**：查看 `git log --oneline gemini-stable..upstream/master` 及相关 PR/Issue 状态，标出已被官方覆盖的本地 commit。
+3. **变基并退役已覆盖补丁**：
+   ```powershell
+   git checkout gemini-stable
+   git rebase -i upstream/master   # drop 已被官方覆盖的 commit；若发生冲突且官方已覆盖该功能，一律取 upstream（ours in rebase）
+   ```
+   （若依赖变更，执行 `npm ci && npm --prefix kernel ci && npm --prefix pi-subagents ci`。）
+4. **必须全部通过的本地校验门禁**：
+   - `npm run build`、`npm run typecheck`、`npm run check:unused-exports`、`npm run check:test-import-graph`
+   - `npm --prefix kernel test`
+   - 定向回归：`tests/verif-subset-guard.test.ts`、`tests/storage-state-fields.test.ts`、`tests/storage-unified.test.ts`、`tests/wire-contract.test.ts`、`tests/issue3129-v1internal.test.ts`、`tests/issue6963-v1internal-continuation.test.ts`、`tests/issue6964-401-strip-retry.test.ts`、`tests/issue6457-v1internal-checkpoint.test.ts`、`tests/issue6842-google-signed-ordinary-text.test.ts`、`tests/issue-393-registry-window.test.ts`、`tests/routing.test.ts`
+5. **推送个人维护分支**（仅允许对个人 `origin/gemini-stable` 使用 `--force-with-lease`，严禁强推 `master`）：
+   ```powershell
+   git push --force-with-lease origin gemini-stable
+   ```
+6. **热切本机 Antigravity 代理**（本机守护脚本 `~/.config/billion-context/antigravity-bili-daemon.ps1` 直接加载本仓 `dist/index.js`，且受 `#580` source-checkout 守卫保护，不会被 npm 自更新覆盖）：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.config\billion-context\antigravity-bili.ps1" stop
+   powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.config\billion-context\antigravity-bili.ps1" start
+   ```
+   启动后检查 `http://127.0.0.1:18799/__bili/health` 的 `commit` 字段确认已切换为最新构建。
+
 ## 1. Project Overview
 
 **billion-context** is an npm package (`bili` CLI) — a context-compression proxy for AI agents. It sits between an agent client and an upstream LLM provider, injecting acp-kernel's compression pipeline to manage context growth.
