@@ -1,5 +1,5 @@
 import { assignRefs, BLOCKED_REF, highestUsedIndex, indexToRef, refForRaw, refToIndex } from "./refs.js";
-import { remintCoveredLiveIds } from "./instance-reid.js";
+import { remintCoveredLiveIdsWithBindings } from "./instance-reid.js";
 import { prune } from "./prune.js";
 import { syncBlocks } from "./sync.js";
 import { advanceSurvival, activeBlocks, blockById } from "./state.js";
@@ -1075,23 +1075,34 @@ export function createCore(ports: Ports = {}): CompressionCore {
     // message texts receive an <acp> tag.
     const strategy: RenderStrategy = input.renderTags ?? "all";
     const nodes = buildNodes(strategy);
-    // #462: snapshot the raw inbound ids BEFORE any node runs — reconcile-
-    // live-ids consumes the PREVIOUS pass's snapshot (echo continuity), and the
-    // returned state carries THIS pass's snapshot for the next one.
+    // #462 / #8135: snapshot post-remint ids emitted by reconcile-live-ids
+    // (falling back to raw inbound ids if a custom pipeline omits that node) so
+    // Turn N+1 does not pollute state.lastPassIds with pre-remint bare ids that
+    // would skip reminting and let prune drop a live signed lead functionCall.
     const inboundIds = input.messages.map((m) => m.id);
     const result = runPipeline(nodes, initial, ctx);
+    const passIds = result.effects.postRemintIds ?? inboundIds;
+    const remintBindings = result.effects.remintBindings;
     // #2362: lift dead-ref tombstones whose messages came back into the resent
     // view (tombstone-with-clear — types.CompressionState.deadRefs).
     let deadRefs = result.state.deadRefs;
     if (deadRefs && deadRefs.length > 0) {
-      const inboundSet = new Set(inboundIds);
+      const inboundSet = new Set(passIds);
+      for (const id of inboundIds) inboundSet.add(id);
       const kept = deadRefs.filter((ref) => {
         const rawId = result.state.messageRefs.byRef[ref];
         return !(rawId !== undefined && inboundSet.has(rawId));
       });
       deadRefs = kept.length > 0 ? kept : undefined;
     }
-    const state = { ...result.state, lastPassIds: inboundIds, deadRefs };
+    const baseState = { ...result.state };
+    delete baseState.remintBindings;
+    const state = {
+      ...baseState,
+      lastPassIds: passIds,
+      deadRefs,
+      ...(remintBindings !== undefined ? { remintBindings } : {}),
+    };
     const ccrEffect = result.effects.ccr as CcrEffect | undefined;
     // #6928: the #4521 armed-but-silent refresh line ("[ACP status: …]",
     // emitted on turns where a nudge plan is armed but its banner is not
@@ -1212,7 +1223,19 @@ export function createCore(ports: Ports = {}): CompressionCore {
 const reconcileLiveIdsNode: PipelineNode = {
   name: "reconcile-live-ids",
   run(io) {
-    return { ...io, messages: remintCoveredLiveIds(io.messages, io.state) };
+    const reminted = remintCoveredLiveIdsWithBindings(io.messages, io.state);
+    const postRemintIds = reminted.messages.map((m) => m.id);
+    return {
+      ...io,
+      messages: reminted.messages,
+      effects: {
+        ...io.effects,
+        postRemintIds,
+        ...(reminted.bindings !== undefined
+          ? { remintBindings: reminted.bindings }
+          : {}),
+      },
+    };
   },
 };
 
@@ -2833,6 +2856,9 @@ function cloneState(state: CompressionState): CompressionState {
         : {}),
     ...(state.suppressMintingOnce !== undefined
         ? { suppressMintingOnce: state.suppressMintingOnce }
+        : {}),
+    ...(state.remintBindings !== undefined
+        ? { remintBindings: { ...state.remintBindings } }
         : {}),
   };
 }

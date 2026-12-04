@@ -83,7 +83,7 @@ import type { CompressionState } from "acp-kernel";
 export const KSTATE_RESIDUAL_FIELDS = [
     "viewLatches", "emergencyTruncateLatch", "absorbed", "rules", "nudge",
     "stats", "terminalStreak", "nextRuleId", "deadRefs", "sweptOrphanCallIds",
-    "renderDeferredRefs", "refLedgerAligned", "timestampsHighWaterRefSeq",
+    "renderDeferredRefs", "refLedgerAligned", "timestampsHighWaterRefSeq", "remintBindings",
 ] as const;
 
 export function serializeKstateResidual(state: CompressionState): string {
