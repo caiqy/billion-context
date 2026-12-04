@@ -34,6 +34,11 @@ export interface NodeEffects {
    *  pre-transform-snapshot node so the view-latch node can replay latched
    *  bytes for messages the transform nodes dropped or rewrote. */
   preTransformMessages?: CoreMessage[];
+  /** #8135: post-remint message ids and raw-to-minted bindings emitted by
+   *  reconcileLiveIdsNode so processTurn persists them into state.lastPassIds
+   *  and state.remintBindings instead of pre-remint bare ids. */
+  postRemintIds?: string[];
+  remintBindings?: Record<string, string>;
   readonly [key: string]: unknown;
 }
 

@@ -34,6 +34,11 @@ export function mergeState(parsed: CompressionState): CompressionState {
         nextRunId: parsed.nextRunId ?? fresh.nextRunId,
         tokenSnapshot: parsed.tokenSnapshot ?? fresh.tokenSnapshot,
         lastPassIds: parsed.lastPassIds ?? fresh.lastPassIds,
+        ...(parsed.remintBindings !== undefined
+            ? { remintBindings: parsed.remintBindings }
+            : fresh.remintBindings !== undefined
+                ? { remintBindings: fresh.remintBindings }
+                : {}),
         hiddenOrphanRefs: parsed.hiddenOrphanRefs ?? fresh.hiddenOrphanRefs,
         // #2362: without this a restart forgets which refs are dead and the
         // model re-learns each one by failing a compress call again.
@@ -107,5 +112,6 @@ export function mergeState(parsed: CompressionState): CompressionState {
 export const COMPRESSION_STATE_FIELDS: readonly (keyof CompressionState)[] = (() => {
     const probe = createInitialState();
     probe.timestampsHighWaterRefSeq = 0; // conditionally-spread; undefined on a fresh state
+    probe.remintBindings = {}; // conditionally-spread; undefined on a fresh state
     return Object.keys(mergeState(probe)) as (keyof CompressionState)[];
 })();

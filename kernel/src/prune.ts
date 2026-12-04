@@ -447,9 +447,120 @@ function pairSafeAnchorIndex(
 /** #3642: the wire message index a core was flattened from (set by every
  *  codec; kernel-rendered cores carry none). Declared locally so prune stays
  *  free of wire-module imports. */
-type WireIndexedCore = { wireIndex?: number };
+type WireIndexedCore = {
+  wireIndex?: number;
+  googleThoughtSignature?: string;
+  rawGoogleParts?: unknown[];
+};
 const wireIndexOf = (m: CoreMessage): number | undefined =>
   (m as WireIndexedCore).wireIndex;
+
+function hasGoogleThoughtSignature(m: CoreMessage): boolean {
+  const s = m as WireIndexedCore;
+  if (
+    typeof s.googleThoughtSignature === "string" &&
+    s.googleThoughtSignature.length > 0
+  ) {
+    return true;
+  }
+  if (Array.isArray(s.rawGoogleParts)) {
+    for (const part of s.rawGoogleParts) {
+      if (
+        typeof part === "object" &&
+        part !== null &&
+        typeof (part as { thoughtSignature?: unknown }).thoughtSignature ===
+          "string" &&
+        (part as { thoughtSignature: string }).thoughtSignature.length > 0
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** #8135 protocol backstop: pre-scan assistant tool-calls grouped by wireIndex.
+ *  If a wireIndex has a covered thoughtSignature-bearing tool-call AND a
+ *  surviving unsigned tool-call (with no other surviving signed part in that
+ *  wireIndex), keep all tool-calls in that wireIndex together with their paired
+ *  tool-results so Gemini never receives an unsigned leading functionCall. */
+function collectProtectedSignedBatchIndices(
+  messages: CoreMessage[],
+  coveredBases: Set<string>,
+  seqIntervals: Array<{ start: number; end: number }>,
+  firstUserIndex: number,
+  firstUserPinEnd: number,
+  knownSummaryIds: Set<string>,
+): Set<number> {
+  const groups = new Map<
+    number,
+    {
+      hasDroppedSignedCall: boolean;
+      hasSurvivingSignedPart: boolean;
+      hasSurvivingUnsignedCall: boolean;
+      callIndices: number[];
+    }
+  >();
+
+  for (let i = 0; i < messages.length; i++) {
+    if (firstUserIndex >= 0 && i >= firstUserIndex && i < firstUserPinEnd) {
+      continue;
+    }
+    const m = messages[i]!;
+    if (m.role !== "assistant") continue;
+    if (isRenderedSummaryMessage(m) && knownSummaryIds.has(m.id)) continue;
+    const wi = wireIndexOf(m);
+    if (wi === undefined) continue;
+    const willDrop =
+      isCovered(m.id, coveredBases) || isCoveredBySeq(m.ledgerSeq, seqIntervals);
+    const signed = hasGoogleThoughtSignature(m);
+    let g = groups.get(wi);
+    if (!g) {
+      g = {
+        hasDroppedSignedCall: false,
+        hasSurvivingSignedPart: false,
+        hasSurvivingUnsignedCall: false,
+        callIndices: [],
+      };
+      groups.set(wi, g);
+    }
+    if (!willDrop && signed) g.hasSurvivingSignedPart = true;
+    if (m.contentType === "tool-call") {
+      g.callIndices.push(i);
+      if (willDrop && signed) g.hasDroppedSignedCall = true;
+      else if (!willDrop && !signed) g.hasSurvivingUnsignedCall = true;
+    }
+  }
+
+  const keepIndices = new Set<number>();
+  const protectedCallIds = new Set<string>();
+  for (const g of groups.values()) {
+    if (
+      g.hasDroppedSignedCall &&
+      g.hasSurvivingUnsignedCall &&
+      !g.hasSurvivingSignedPart
+    ) {
+      for (const idx of g.callIndices) {
+        keepIndices.add(idx);
+        const callId = messages[idx]!.toolCallId;
+        if (typeof callId === "string") protectedCallIds.add(callId);
+      }
+    }
+  }
+  if (protectedCallIds.size > 0) {
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i]!;
+      if (
+        m.contentType === "tool-result" &&
+        typeof m.toolCallId === "string" &&
+        protectedCallIds.has(m.toolCallId)
+      ) {
+        keepIndices.add(i);
+      }
+    }
+  }
+  return keepIndices;
+}
 
 function rebuildMessages(
   messages: CoreMessage[],
@@ -515,6 +626,14 @@ function rebuildMessages(
           ),
     }))
     .sort((left, right) => left.insertAt - right.insertAt);
+  const protectedSignedBatchIndices = collectProtectedSignedBatchIndices(
+    messages,
+    coveredBases,
+    seqIntervals,
+    firstUserIndex,
+    firstUserPinEnd,
+    knownSummaryIds,
+  );
   const result: CoreMessage[] = [];
   const pending = [...safeAnchors];
 
@@ -535,12 +654,14 @@ function rebuildMessages(
       index = firstUserPinEnd - 1;
       continue;
     }
-    if (isCovered(messages[index]!.id, coveredBases)) continue;
-    // #4316 layer 3: positional coverage — a stamped message inside any
-    // active block's exact ledger interval is covered even when its id was
-    // re-minted (the id check above just missed it by construction). Runs
-    // after the pin and the id path so unstamped behavior is untouched.
-    if (isCoveredBySeq(messages[index]!.ledgerSeq, seqIntervals)) continue;
+    if (!protectedSignedBatchIndices.has(index)) {
+      if (isCovered(messages[index]!.id, coveredBases)) continue;
+      // #4316 layer 3: positional coverage — a stamped message inside any
+      // active block's exact ledger interval is covered even when its id was
+      // re-minted (the id check above just missed it by construction). Runs
+      // after the pin and the id path so unstamped behavior is untouched.
+      if (isCoveredBySeq(messages[index]!.ledgerSeq, seqIntervals)) continue;
+    }
     // A stale copy of a block's summary from a previously-pruned view:
     // the freshly rendered one above replaces it. Active blocks re-render
     // at their anchor; consumed blocks (chain re-fold) are covered by their

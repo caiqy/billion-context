@@ -77,10 +77,24 @@ function reasoningCompanionWillBePruned(
  * ids and the block legitimately resurrects (carrier + prune, the #462
  * economy restored).
  */
-export function remintCoveredLiveIds(
+export interface RemintResult {
+  messages: CoreMessage[];
+  bindings: Record<string, string> | undefined;
+}
+
+function bindingSlotOrder(base: string, root: string): number {
+  if (base === root) return 0;
+  if (base.startsWith(`${root}_`)) {
+    const n = Number(base.slice(root.length + 1));
+    if (Number.isInteger(n) && n > 0) return n;
+  }
+  return Number.MAX_SAFE_INTEGER;
+}
+
+export function remintCoveredLiveIdsWithBindings(
   messages: CoreMessage[],
   state: CompressionState,
-): CoreMessage[] {
+): RemintResult {
   const coveredBases = new Set<string>();
   for (const id of coveredMessageIds(state)) coveredBases.add(baseIdOf(id));
   const inactiveBases = new Set<string>();
@@ -90,12 +104,18 @@ export function remintCoveredLiveIds(
       inactiveBases.add(baseIdOf(id));
     }
   }
-  if (coveredBases.size === 0 && inactiveBases.size === 0) return messages;
+  const prevBindings = state.remintBindings;
+  const hasAnyPrevBinding =
+    prevBindings !== undefined && Object.keys(prevBindings).length > 0;
+  if (coveredBases.size === 0 && inactiveBases.size === 0 && !hasAnyPrevBinding) {
+    return { messages, bindings: undefined };
+  }
   // Pre-feature persisted state has no prior-pass snapshot: fall back to
   // renumber-nothing (0.0.95 semantics) for this one pass. The snapshot is
   // written below in processTurn, so the next pass discriminates correctly.
-  if (!state.lastPassIds) return messages;
+  if (!state.lastPassIds) return { messages, bindings: undefined };
   const prior = new Set(state.lastPassIds);
+  const priorBases = new Set(state.lastPassIds.map(baseIdOf));
 
   const groups = new Map<string, number[]>();
   for (let i = 0; i < messages.length; i++) {
@@ -106,64 +126,157 @@ export function remintCoveredLiveIds(
     else groups.set(root, [i]);
   }
 
+  const prevBindingsByRoot = new Map<string, Array<[string, string]>>();
+  if (prevBindings) {
+    for (const [rawBase, targetBase] of Object.entries(prevBindings)) {
+      const root = clusterRoot(rawBase);
+      if (root === null) continue;
+      const list = prevBindingsByRoot.get(root);
+      if (list) list.push([rawBase, targetBase]);
+      else prevBindingsByRoot.set(root, [[rawBase, targetBase]]);
+    }
+    for (const [root, list] of prevBindingsByRoot) {
+      list.sort(
+        (a, b) => bindingSlotOrder(a[0], root) - bindingSlotOrder(b[0], root),
+      );
+    }
+  }
+
   const next = [...messages];
+  const nextBindings: Record<string, string> = {};
   let changed = false;
   for (const [root, idxs] of groups) {
+    const prevGroupBindings = prevBindingsByRoot.get(root);
     // Only renumber when some live instance claims an id a folded copy owns
-    // (active or inactive); otherwise the converter's numbering is already
-    // collision-free here.
+    // (active or inactive) or this root has active remint bindings from the
+    // previous pass (#8135).
     const conflict = idxs.some(
       (i) =>
         coveredBases.has(baseIdOf(messages[i]!.id)) ||
         inactiveBases.has(baseIdOf(messages[i]!.id)),
     );
-    if (!conflict) continue;
+    if (!conflict && !prevGroupBindings) continue;
+
+    const boundIndices = new Set<number>();
+    const usedTargets = new Set<string>();
+
+    // Pass A (#8135): deterministically replay established remint bindings so
+    // Turn N+1 keeps the exact post-remint id minted on Turn N (zero ref churn,
+    // prefix cache intact, and newly folded reminted ids stay folded).
+    if (prevGroupBindings && prevGroupBindings.length > 0) {
+      const prevTargets = prevGroupBindings.map((entry) => entry[1]);
+      let alignedTargets: string[] | null = null;
+      if (idxs.length < prevTargets.length) {
+        const headCovered = coveredBases.has(prevTargets[0]!);
+        const tailLive = !coveredBases.has(prevTargets[prevTargets.length - 1]!);
+        if (headCovered && tailLive) {
+          alignedTargets = prevTargets.slice(prevTargets.length - idxs.length);
+        }
+      }
+      for (let pos = 0; pos < idxs.length; pos++) {
+        const i = idxs[pos]!;
+        const id = messages[i]!.id;
+        const rawBase = baseIdOf(id);
+        let targetBase: string | undefined;
+        if (alignedTargets !== null) {
+          targetBase = alignedTargets[pos];
+        } else if (
+          prevBindings &&
+          Object.prototype.hasOwnProperty.call(prevBindings, rawBase)
+        ) {
+          targetBase = prevBindings[rawBase];
+        }
+        if (
+          targetBase === undefined ||
+          targetBase === rawBase ||
+          usedTargets.has(targetBase)
+        ) {
+          continue;
+        }
+        const hash = id.indexOf("#");
+        const tail = hash > 0 ? id.slice(hash) : "";
+        const minted = `${targetBase}${tail}`;
+        next[i] = { ...messages[i]!, id: minted };
+        boundIndices.add(i);
+        usedTargets.add(targetBase);
+        nextBindings[rawBase] = targetBase;
+        changed = true;
+      }
+    }
+
     // #2695: an inactive block's covered id is only renumbered away when the
     // same root shows prior-pass continuity (see header) — a whole-root
     // rewind keeps its ids so the block can resurrect.
-    const rootContinues = idxs.some((i) => prior.has(messages[i]!.id));
+    const rootContinues = idxs.some(
+      (i) =>
+        prior.has(messages[i]!.id) ||
+        (boundIndices.has(i) && prior.has(next[i]!.id)),
+    );
     // Renumbered ids must dodge both folded-claimed numbers and ids other
     // live instances of this root already hold (untouched ones keep theirs).
-    const liveIds = new Set(idxs.map((i) => baseIdOf(messages[i]!.id)));
+    const liveIds = new Set<string>(usedTargets);
+    for (const i of idxs) {
+      liveIds.add(baseIdOf(next[i]!.id));
+    }
     let k = 1;
     for (const i of idxs) {
+      if (boundIndices.has(i)) continue;
       const id = messages[i]!.id;
-      const exactCovered = coveredBases.has(baseIdOf(id));
-      const exactCoveredInactive = inactiveBases.has(baseIdOf(id));
-      // Only a genuinely new instance is renumbered: its exact id is claimed
-      // by a folded copy AND it was absent from the previous pass. Everything
-      // else — the folded original's own resend (prior.has), converter-numbered
-      // "_n" forms that no folded copy claims, the live un-folded bare, and
-      // (#2695) a whole-root rewind onto an inactive block — keeps the
-      // converter's numbering; renumbering those would only churn the
-      // prefix cache and let summarized content escape prune (#462).
-      if (prior.has(id)) continue;
-      if (!exactCovered && !(exactCoveredInactive && rootContinues)) continue;
-      // Hosts that strip thinking blocks on one turn (e.g. model switch or
-      // keep:0) and restore them on the next leave a covered reasoning core
-      // absent from `prior` while its folded companion stayed in `prior`;
-      // re-minting it would leak historical thinking past prune.
-      if (
-        messages[i]!.contentType === "reasoning" &&
-        reasoningCompanionWillBePruned(messages, i, coveredBases, prior)
-      ) {
-        continue;
+      const rawBase = baseIdOf(id);
+      const displacedByBinding = usedTargets.has(rawBase);
+      if (!displacedByBinding) {
+        const exactCovered = coveredBases.has(rawBase);
+        const exactCoveredInactive = inactiveBases.has(rawBase);
+        // Only a genuinely new instance is renumbered: its exact id is claimed
+        // by a folded copy AND it was absent from the previous pass. Everything
+        // else — the folded original's own resend (prior.has), converter-numbered
+        // "_n" forms that no folded copy claims, the live un-folded bare, and
+        // (#2695) a whole-root rewind onto an inactive block — keeps the
+        // converter's numbering; renumbering those would only churn the
+        // prefix cache and let summarized content escape prune (#462).
+        if (prior.has(id)) continue;
+        if (!exactCovered && !(exactCoveredInactive && rootContinues)) continue;
+        // Hosts that strip thinking blocks on one turn (e.g. model switch or
+        // keep:0) and restore them on the next leave a covered reasoning core
+        // absent from `prior` while its folded companion stayed in `prior`;
+        // re-minting it would leak historical thinking past prune.
+        if (
+          messages[i]!.contentType === "reasoning" &&
+          reasoningCompanionWillBePruned(messages, i, coveredBases, prior)
+        ) {
+          continue;
+        }
       }
       while (
         coveredBases.has(`${root}_${k}`) ||
         inactiveBases.has(`${root}_${k}`) ||
         liveIds.has(`${root}_${k}`) ||
+        usedTargets.has(`${root}_${k}`) ||
+        priorBases.has(`${root}_${k}`) ||
         prior.has(`${root}_${k}`)
       )
         k++;
       const hash = id.indexOf("#");
       const tail = hash > 0 ? id.slice(hash) : "";
-      const minted = `${root}_${k}${tail}`;
-      liveIds.add(baseIdOf(minted));
+      const mintedBase = `${root}_${k}`;
+      const minted = `${mintedBase}${tail}`;
+      liveIds.add(mintedBase);
+      usedTargets.add(mintedBase);
+      nextBindings[rawBase] = mintedBase;
       next[i] = { ...messages[i]!, id: minted };
       k++;
       changed = true;
     }
   }
-  return changed ? next : messages;
+  return {
+    messages: changed ? next : messages,
+    bindings: Object.keys(nextBindings).length > 0 ? nextBindings : undefined,
+  };
+}
+
+export function remintCoveredLiveIds(
+  messages: CoreMessage[],
+  state: CompressionState,
+): CoreMessage[] {
+  return remintCoveredLiveIdsWithBindings(messages, state).messages;
 }

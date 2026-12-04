@@ -444,6 +444,11 @@ export interface CompressionState {
    * 0.0.95 semantics (renumber nothing), self-heals once written. Written
    * every processTurn. */
   lastPassIds?: string[];
+  /** #8135: raw-inbound-base → post-remint-base map carried from the previous
+   *  processTurn pass so reminted live ids stay deterministic across turns
+   *  without ref churn or Turn N+1 prune collisions. Conditionally present
+   *  only when a turn actually remints an id. */
+  remintBindings?: Record<string, string>;
   nextBlockId: number;
   nextRunId: number;
 }
