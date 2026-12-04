@@ -131,13 +131,35 @@ function v1ContentTokens(entry: Record<string, unknown>): number {
     if (!Array.isArray(parts)) return 0;
     let tokens = 0;
     for (const p of parts) {
-        if (typeof p === "string") tokens += defaultCountTokens(p);
-        else if (p && typeof p === "object") {
-            const t = (p as { text?: unknown }).text;
-            if (typeof t === "string") tokens += defaultCountTokens(t);
+        if (typeof p === "string") {
+            tokens += defaultCountTokens(p);
+        } else if (p && typeof p === "object") {
+            const rec = p as Record<string, unknown>;
+            const t = rec.text;
+            if (
+                typeof t === "string" &&
+                rec.functionCall === undefined &&
+                rec.functionResponse === undefined &&
+                rec.inlineData === undefined &&
+                rec.fileData === undefined
+            ) {
+                tokens += defaultCountTokens(t);
+            } else {
+                try {
+                    tokens += defaultCountTokens(JSON.stringify(rec));
+                } catch {
+                    if (typeof t === "string") tokens += defaultCountTokens(t);
+                }
+            }
         }
     }
     return tokens;
+}
+
+function hasFunctionResponsePart(entry: Record<string, unknown>): boolean {
+    const parts = entry.parts;
+    if (!Array.isArray(parts)) return false;
+    return parts.some((p) => p !== null && typeof p === "object" && (p as Record<string, unknown>).functionResponse !== undefined);
 }
 
 export function truncateV1ContentsForBudget(
@@ -175,9 +197,13 @@ export function truncateV1ContentsForBudget(
         tailTokens += t;
     }
     // Role-alternation-safe at the join: the tail's first entry must not share
-    // the anchor's role (Gemini rejects two consecutive same-role entries).
+    // the anchor's role (Gemini rejects two consecutive same-role entries), and
+    // must not begin with an orphaned functionResponse whose preceding model
+    // functionCall was trimmed away.
     if (anchor) {
         while (tail.length > 0 && (tail[0] as { role?: unknown }).role === anchor.role) tail.shift();
+    } else {
+        while (tail.length > 0 && hasFunctionResponsePart(tail[0]!)) tail.shift();
     }
     const result = anchor ? [anchor, ...tail] : tail;
     const resultTokens = result.reduce((s, c) => s + v1ContentTokens(c), 0);

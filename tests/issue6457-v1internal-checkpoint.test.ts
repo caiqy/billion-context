@@ -278,3 +278,19 @@ test("#6457 C: pathological checkpoint (single giant message) → local 413, not
         proxy.close(); upstream.close();
     }
 });
+
+test("#6457 D: truncateV1ContentsForBudget accounts for functionCall/functionResponse parts", () => {
+    const toolHeavy = [
+        { role: "user", parts: [{ text: "initial task" }] },
+        ...Array.from({ length: 12 }, (_, i) => [
+            { role: "model", parts: [{ functionCall: { name: "read_file", args: { path: `file_${i}.ts` } } }] },
+            { role: "user", parts: [{ functionResponse: { name: "read_file", response: { output: `payload-${i} ` + "x".repeat(4000) } } }] },
+        ]).flat(),
+    ];
+    const res = truncateV1ContentsForBudget(toolHeavy, 4000);
+    assert.equal(res.truncated, true, "tool-heavy history must be truncated instead of treated as 0 tokens");
+    assert.equal(res.fits, true, "truncated tool-heavy history must fit within budget");
+    assert.ok(res.contents.length < toolHeavy.length, "older tool turns trimmed");
+    assert.equal((res.contents[0]!.parts as Array<{ text?: string }>)[0]!.text, "initial task", "anchor preserved");
+    assert.equal(res.contents[1]!.role, "model", "role alternation preserved at join (no orphaned functionResponse after user anchor)");
+});

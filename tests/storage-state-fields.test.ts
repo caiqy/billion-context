@@ -25,6 +25,7 @@ test("#4192: sweptOrphanCallIds / pendingOrphanSweepMinRef survive the unified r
             ...createInitialState(),
             sweptOrphanCallIds: ["m00042", "m00043"],
             pendingOrphanSweepMinRef: 42,
+            remintBindings: { h_0123456789abcdef: "h_0123456789abcdef_1" },
         };
         const legacy = {
             id: "sf-1",
@@ -51,6 +52,10 @@ test("#4192: sweptOrphanCallIds / pendingOrphanSweepMinRef survive the unified r
         // The two fields the hand list dropped (#4192) must round-trip intact.
         assert.deepEqual((view.state as Record<string, unknown>).sweptOrphanCallIds, ["m00042", "m00043"]);
         assert.equal((view.state as Record<string, unknown>).pendingOrphanSweepMinRef, 42);
+        assert.deepEqual(
+            (view.state as Record<string, unknown>).remintBindings,
+            { h_0123456789abcdef: "h_0123456789abcdef_1" },
+        );
         store.close();
     } finally {
         rmSync(dir, { recursive: true, force: true });
@@ -71,5 +76,6 @@ test("mechanism: every field of a fresh state is covered by the derived list (no
     // Nothing stale either. Mirrors the derivation probe in src/state-hydration.ts.
     const probe = createInitialState();
     probe.timestampsHighWaterRefSeq = 0;
+    probe.remintBindings = {};
     assert.deepEqual([...COMPRESSION_STATE_FIELDS], Object.keys(mergeState(probe)));
 });
