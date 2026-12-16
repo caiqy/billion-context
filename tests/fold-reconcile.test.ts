@@ -1705,15 +1705,17 @@ test("P2-C: reconcileFoldCoverage reaping preserves live reminted _1 refs when i
     const session = getSession(`p2c-reap-remint-${Date.now()}`);
     session.state.blocks.push({
         blockId: "b1",
+        runId: "r1",
         tier: 1,
         summary: "zombie summary",
         directMessageIds: [...zombieIds],
         directBlockIds: [],
         effectiveMessageIds: [...zombieIds],
-        effectiveTokens: 500,
-        summaryTokens: 20,
-        active: true,
+        compressedTokens: 500,
         createdAt: 1,
+        survivedCount: 0,
+        generation: "young",
+        active: true,
     });
     session.state.remintBindings = { [bareDup]: remintedDup };
     session.state.messageRefs.byRaw[remintedDup] = "m00099";

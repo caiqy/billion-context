@@ -62,7 +62,7 @@ function systemInstruction(): Record<string, unknown> {
     return { parts: [{ text: head + "\n</user_information>" }] };
 }
 
-function v1Request(contents: { role: string; parts: { text: string }[] }[]): Record<string, unknown> {
+function v1Request(contents: { role: string; parts: Record<string, unknown>[] }[]): Record<string, unknown> {
     return {
         project: "aicode-consumers",
         requestId: `checkpoint/${CONV_ID}`,

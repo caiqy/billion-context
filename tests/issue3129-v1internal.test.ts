@@ -762,10 +762,11 @@ test("P1-F: first-sight <CONTEXT_SUMMARY> with 0 prior blocks records v1Compacte
             parts: [{ text: "\x3cCONTEXT_SUMMARY\x3e\nThe following is a summary of the conversation history that has been truncated to fit within the context window:\n\nThis summary was generated at 12:00.\nPrior summary generation 1.\n\x3c/CONTEXT_SUMMARY\x3e" }],
         };
         const base = v1Request({ convId, tools: true });
+        const baseReq = base.request as Record<string, unknown>;
         const req1 = {
             ...base,
             request: {
-                ...base.request,
+                ...baseReq,
                 contents: [summaryTurn, { role: "user", parts: [{ text: "Continue work." }] }],
             },
         };
@@ -782,20 +783,22 @@ test("P1-F: first-sight <CONTEXT_SUMMARY> with 0 prior blocks records v1Compacte
         // SAME summary generation — must NOT misclassify as a new compaction!
         session.state.blocks.push({
             blockId: "b1",
+            runId: "r1",
             tier: 1,
             summary: "new fold in same generation",
             directMessageIds: ["h_deadbeef00000001", "h_deadbeef00000002"],
             directBlockIds: [],
             effectiveMessageIds: ["h_deadbeef00000001", "h_deadbeef00000002"],
-            effectiveTokens: 400,
-            summaryTokens: 20,
-            active: true,
+            compressedTokens: 400,
             createdAt: Date.now(),
+            survivedCount: 0,
+            generation: "young",
+            active: true,
         });
         const req2 = {
             ...base,
             request: {
-                ...base.request,
+                ...baseReq,
                 contents: [
                     summaryTurn,
                     { role: "model", parts: [{ text: "ack" }] },
