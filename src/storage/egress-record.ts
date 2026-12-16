@@ -43,7 +43,7 @@
  */
 
 import { diffEgressView, egressReplay, egressStructKeys, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
-import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, EgressBlockCorruptError, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
+import { buildEgressBlockSnapshots, diffBlockSet, remintBindingsChangedInResidual, serializeKstateResidual, EgressBlockCorruptError, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
 import { log as loggerLog } from "../logger.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
@@ -805,6 +805,7 @@ export interface EgressOpLogStore {
      *  — a store without block tables (test shims) skips ledgering entirely;
      *  the production UnifiedStore implements both. */
     egressBlockView?(sessionId: string): Map<string, EgressBlockSnapshot>;
+    egressBlockLastKstate?(sessionId: string): string | null;
     egressBlockAppendOps?(sessionId: string, ops: EgressBlockOp[], kstateJson: string | null, nowMs: number): number[];
     /** discussions/8312 (the table-as-input-domain flip): the FOLD write —
       *  the message batch and the block batch in ONE transaction (either
@@ -1458,8 +1459,27 @@ function computeFoldBlockPlan(
         const prev = store.egressBlockView(sessionId);
         const current = buildEgressBlockSnapshots(ledger, view, prevView, prev);
         const ops = diffBlockSet(prev, current);
-        if (ops.length === 0) return null;
-        return { ops, kstateJson: serializeKstateResidual(ledger.state) };
+        const kstateJson = serializeKstateResidual(ledger.state);
+        if (ops.length === 0) {
+            // P2-1: when block snapshots did not change (e.g. an inactive block
+            // stays put) but remintBindings changed or were cleared, emit one
+            // no-op U carrying the updated sidecar so cold reload cannot
+            // resurrect cleared bindings.
+            if (current.size > 0 && typeof store.egressBlockLastKstate === "function") {
+                const lastKstate = store.egressBlockLastKstate(sessionId);
+                if (remintBindingsChangedInResidual(lastKstate, kstateJson)) {
+                    const first = current.entries().next().value as [string, EgressBlockSnapshot] | undefined;
+                    if (first) {
+                        return {
+                            ops: [{ type: "U", blockId: first[0], snapshot: first[1] }],
+                            kstateJson,
+                        };
+                    }
+                }
+            }
+            return null;
+        }
+        return { ops, kstateJson };
     } catch (err) {
         loggerLog(
             "warn",
@@ -1502,8 +1522,25 @@ function ledgerEgressBlocks(
         const prev = store.egressBlockView(sessionId);
         const current = buildEgressBlockSnapshots(ledger, view, prevView, prev);
         const ops = diffBlockSet(prev, current);
-        if (ops.length === 0) return;
-        store.egressBlockAppendOps(sessionId, ops, serializeKstateResidual(ledger.state), nowMs);
+        const kstateJson = serializeKstateResidual(ledger.state);
+        if (ops.length === 0) {
+            if (current.size > 0 && typeof store.egressBlockLastKstate === "function") {
+                const lastKstate = store.egressBlockLastKstate(sessionId);
+                if (remintBindingsChangedInResidual(lastKstate, kstateJson)) {
+                    const first = current.entries().next().value as [string, EgressBlockSnapshot] | undefined;
+                    if (first) {
+                        store.egressBlockAppendOps(
+                            sessionId,
+                            [{ type: "U", blockId: first[0], snapshot: first[1] }],
+                            kstateJson,
+                            nowMs,
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        store.egressBlockAppendOps(sessionId, ops, kstateJson, nowMs);
     } catch (err) {
         loggerLog(
             "warn",

@@ -1931,6 +1931,9 @@ export function resetSessionCompression(session: Session): void {
     delete session.stats.contextEstimateCalibrated;
     // #1820: same lineage argument — the anchored rebuilt payload is gone too.
     delete session.metadata.postRebuildAnchor;
+    // P1-8 / P1-6: invalidate any pre-compaction v1internal continuation cache
+    // so a post-rebase leg can never replay an obsolete generation's egress body.
+    if (session.transient) delete session.transient.v1ContinuationReplay;
     session.stats.contextTokens = 0;
     delete session.stats.contextTokensSource;
     session.metadata.nativeCompactionAt = Date.now();

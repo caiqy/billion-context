@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import http from "node:http";
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
 import { applyRemintBindings, renderNudgeText, viableRanges } from "acp-kernel";
@@ -331,17 +332,25 @@ export async function prepareGoogle(
         // Antigravity can land just [summary, request], below #1001's rewrite
         // threshold. Rebase BEFORE rendering: a repeated tool call can reuse a
         // covered id and lose the signed leader of a parallel batch. The same
-        // frame persists on normal resends, so also require loss of a majority
-        // of active coverage. No changes to calls, signatures or id generation.
+        // frame persists on normal resends, so track the processed summary
+        // fingerprint (P1-6: same-generation resends never re-trigger reset)
+        // and evaluate coverage in the post-remint id space so new folds
+        // covering reminted `_1` ids are not miscounted as 0/N lost.
         if (!isTitleGen && !pluginMode && isV1ContextSummary(req.url ?? "", msgs[0])) {
-            const covered = coveredRealHistoryIds(session.state.blocks);
-            const gap = covered.size ? foldCoverage(covered, msgs.map((m) => m.id)) : null;
-            if (gap && gap.matched * 2 < gap.expected) {
-                const detail = `Antigravity native compaction: ${gap.matched}/${gap.expected} covered id(s) retained; rebasing ACP state`;
-                recordConflict(session, "native-compaction", detail);
-                log("warn", `[${sessionId}] ${detail}`);
-                markNativeCompactionBoundary(session);
-                reconcileNativeCompactionBoundary(session);
+            const summaryFp = createHash("sha256").update(msgs[0]?.text ?? "").digest("hex").slice(0, 16);
+            if (session.metadata.v1CompactedSummaryFp !== summaryFp) {
+                const covered = coveredRealHistoryIds(session.state.blocks);
+                const effectiveIds = applyRemintBindings(msgs, session.state).map((m) => m.id);
+                const gap = covered.size ? foldCoverage(covered, effectiveIds) : null;
+                if (gap && gap.matched * 2 < gap.expected) {
+                    const detail = `Antigravity native compaction: ${gap.matched}/${gap.expected} covered id(s) retained; rebasing ACP state`;
+                    recordConflict(session, "native-compaction", detail);
+                    log("warn", `[${sessionId}] ${detail}`);
+                    markNativeCompactionBoundary(session);
+                    reconcileNativeCompactionBoundary(session);
+                    session.metadata.v1CompactedSummaryFp = summaryFp;
+                    markDirty(session);
+                }
             }
         }
         // #3756 snapshot render: the outbound prefix renders from the unified

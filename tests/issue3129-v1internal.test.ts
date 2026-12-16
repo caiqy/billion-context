@@ -470,6 +470,22 @@ for (const [scenario, description] of Object.entries(compactCases)) {
         session.state.blocks.push({ ...stale, blockId: "b2", summary: "new fold", directMessageIds: fresh, effectiveMessageIds: fresh });
         assert.equal((await send()).status, 200);
         assert.ok(session.state.blocks.some(b => b.blockId === "b2" && b.active));
+
+        // P1-6: a new fold covering post-remint `_1` ids under the SAME
+        // <CONTEXT_SUMMARY> generation must NOT trigger a spurious compact reset
+        // even if v1CompactedSummaryFp is absent (e.g. cold reload).
+        delete session.metadata.v1CompactedSummaryFp;
+        const remintedId = `${msgs[1].id}_1`;
+        session.state.blocks = [
+            { ...stale, blockId: "b1", active: false },
+            { ...stale, blockId: "b3", summary: "reminted fold", directMessageIds: [remintedId], effectiveMessageIds: [remintedId], active: true },
+        ];
+        session.state.remintBindings = { [msgs[1].id]: remintedId };
+        assert.equal((await send()).status, 200);
+        assert.ok(
+            session.state.blocks.some(b => b.blockId === "b3" && b.active),
+            "post-remint active block must survive same-generation <CONTEXT_SUMMARY> resend (P1-6)",
+        );
     });
 }
 

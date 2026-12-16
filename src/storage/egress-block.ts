@@ -68,7 +68,7 @@ import type { SqliteDatabase } from "./driver.js";
 import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, type EgressViewRow } from "./egress-state.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
 import { egressUsageForkCopy, egressUsageForkCopyPrefix } from "./egress-usage.js";
-import type { CompressionState, CompressionBlock } from "acp-kernel";
+import { baseIdOf, type CompressionState, type CompressionBlock } from "acp-kernel";
 
 /**
  * The bounded kstate residual (D4): the CompressionState fields that are NOT
@@ -86,13 +86,109 @@ export const KSTATE_RESIDUAL_FIELDS = [
     "renderDeferredRefs", "refLedgerAligned", "timestampsHighWaterRefSeq", "remintBindings",
 ] as const;
 
+/** Bound remintBindings inside the egress kstate residual (P3-2) so a long or
+ *  anomalous session cannot bloat the <2KB sidecar: keep only bindings whose
+ *  target is still live/referenced (refs, lastPassIds, or block coverage) and
+ *  cap the persisted entry count. */
+const MAX_RESIDUAL_REMINT_BINDINGS = 128;
+
+function compactRemintBindingsForResidual(
+    state: CompressionState,
+): Record<string, string> | undefined {
+    const raw = state.remintBindings;
+    if (!raw || typeof raw !== "object") return undefined;
+    const entries = Object.entries(raw);
+    if (entries.length === 0) return undefined;
+
+    const liveTargets = new Set<string>();
+    const coveredTargets = new Set<string>();
+    if (state.messageRefs?.byRaw) {
+        for (const id of Object.keys(state.messageRefs.byRaw)) {
+            liveTargets.add(baseIdOf(id));
+        }
+    }
+    if (Array.isArray(state.lastPassIds)) {
+        for (const id of state.lastPassIds) liveTargets.add(baseIdOf(id));
+    }
+    for (const block of state.blocks) {
+        for (const id of block.effectiveMessageIds) {
+            const b = baseIdOf(id);
+            liveTargets.add(b);
+            if (block.active) coveredTargets.add(b);
+        }
+    }
+
+    const kept: Array<[string, string]> = [];
+    for (const [k, v] of entries) {
+        if (typeof v !== "string" || v.length === 0 || v === k) continue;
+        if (liveTargets.size > 0 && !liveTargets.has(baseIdOf(v))) continue;
+        kept.push([k, v]);
+    }
+    if (kept.length === 0) return undefined;
+    if (kept.length > MAX_RESIDUAL_REMINT_BINDINGS) {
+        kept.sort((a, b) => {
+            const ac = coveredTargets.has(baseIdOf(a[1])) ? 0 : 1;
+            const bc = coveredTargets.has(baseIdOf(b[1])) ? 0 : 1;
+            return ac - bc;
+        });
+        kept.length = MAX_RESIDUAL_REMINT_BINDINGS;
+    }
+    const out: Record<string, string> = {};
+    for (const [k, v] of kept) out[k] = v;
+    return out;
+}
+
 export function serializeKstateResidual(state: CompressionState): string {
     const residual: Record<string, unknown> = {};
     for (const field of KSTATE_RESIDUAL_FIELDS) {
+        if (field === "remintBindings") {
+            const compact = compactRemintBindingsForResidual(state);
+            if (compact !== undefined) residual[field] = compact;
+            continue;
+        }
         const value = (state as unknown as Record<string, unknown>)[field];
         if (value !== undefined) residual[field] = value;
     }
     return JSON.stringify(residual);
+}
+
+function canonicalRemintBindingsKey(kstateJson: string | null): string {
+    if (!kstateJson) return "";
+    try {
+        const parsed = JSON.parse(kstateJson) as { remintBindings?: unknown };
+        const rb = parsed?.remintBindings;
+        if (!rb || typeof rb !== "object" || Array.isArray(rb)) return "";
+        const entries = Object.entries(rb as Record<string, unknown>)
+            .filter((e): e is [string, string] => typeof e[1] === "string" && e[1].length > 0)
+            .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+        return JSON.stringify(entries);
+    } catch {
+        return "";
+    }
+}
+
+/** P2-1: detect whether `remintBindings` changed (including explicit clearing
+ *  to undefined) between the last recorded block-flow sidecar and this turn's
+ *  serialized residual. */
+export function remintBindingsChangedInResidual(
+    prevKstateJson: string | null,
+    nextKstateJson: string,
+): boolean {
+    return canonicalRemintBindingsKey(prevKstateJson) !== canonicalRemintBindingsKey(nextKstateJson);
+}
+
+/** O(1) lookup of the latest kstate residual stored on `egress_block_flow`
+ *  for `sessionId`, or null when the session has no block-flow rows yet. */
+export function egressBlockLastKstate(
+    db: SqliteDatabase,
+    sessionId: string,
+): string | null {
+    const row = db
+        .prepare(
+            "SELECT kstate_json FROM egress_block_flow WHERE session_id = ? ORDER BY op_seq DESC LIMIT 1",
+        )
+        .get(sessionId) as { kstate_json?: string | null } | undefined;
+    return typeof row?.kstate_json === "string" ? row.kstate_json : null;
 }
 
 /** Serialize the kstate residual from the persisted `kstateJson` (the
@@ -340,10 +436,13 @@ export function rebuildEgressKstateOverlay(
     view: readonly EgressViewRow[],
 ): Record<string, unknown> {
     const out: Record<string, unknown> = {};
+    let parsedSidecar: Record<string, unknown> | null = null;
     if (blockReplay.kstate !== null) {
         try {
             const sidecar = JSON.parse(blockReplay.kstate) as Record<string, unknown>;
+            parsedSidecar = sidecar;
             for (const field of KSTATE_RESIDUAL_FIELDS) {
+                if (field === "remintBindings") continue; // validated & explicitly cleared below
                 if (sidecar[field] !== undefined) out[field] = sidecar[field];
             }
         } catch {
@@ -486,6 +585,30 @@ export function rebuildEgressKstateOverlay(
     }
     if (Object.keys(byRaw).length > 0) out["messageRefs"] = { byRaw, byRef };
     if (Object.keys(tsStamps).length > 0) out["tsStamps"] = tsStamps;
+    // P2-1: explicit clear & live-target validation for remintBindings so cold
+    // reload neither inherits stale column values when the latest sidecar
+    // cleared remintBindings nor resurrects orphaned bindings whose target no
+    // longer exists in the rebuilt live view or block set.
+    if (parsedSidecar !== null) {
+        const rawBindings = parsedSidecar["remintBindings"];
+        if (rawBindings && typeof rawBindings === "object" && !Array.isArray(rawBindings)) {
+            const validTargets = new Set<string>();
+            for (const id of Object.keys(byRaw)) validTargets.add(baseIdOf(id));
+            const rebuiltBlocks = Array.isArray(out["blocks"]) ? (out["blocks"] as CompressionBlock[]) : [];
+            for (const b of rebuiltBlocks) {
+                for (const id of b.effectiveMessageIds ?? []) validTargets.add(baseIdOf(id));
+            }
+            const validated: Record<string, string> = {};
+            for (const [k, v] of Object.entries(rawBindings as Record<string, unknown>)) {
+                if (typeof v !== "string" || v.length === 0 || v === k) continue;
+                if (validTargets.size > 0 && !validTargets.has(baseIdOf(v))) continue;
+                validated[k] = v;
+            }
+            out["remintBindings"] = Object.keys(validated).length > 0 ? validated : undefined;
+        } else {
+            out["remintBindings"] = undefined;
+        }
+    }
     return out;
 }
 

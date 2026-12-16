@@ -23,16 +23,20 @@ import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import {
     egressBlockAppend,
+    egressBlockLastKstate,
     egressBlockView,
     egressBlockReplay,
     egressPointFork,
     diffBlockSet,
+    rebuildEgressKstateOverlay,
+    remintBindingsChangedInResidual,
+    serializeKstateResidual,
     EgressBlockCorruptError,
     type EgressBlockOp,
     type EgressBlockSnapshot,
 } from "../src/storage/egress-block.ts";
 import { egressAppendTurn, egressStateView, egressStateAt } from "../src/storage/egress-state.ts";
-import type { CompressionBlock } from "acp-kernel";
+import { createInitialState, type CompressionBlock } from "acp-kernel";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-block-hermetic-"));
@@ -402,5 +406,56 @@ test("corrupt: D on missing target throws", () => {
                 { type: "D", blockId: "b1", snapshot: snap({ reaped: true }) },
             ], null, 1_000);
         }, EgressBlockCorruptError);
+    } finally { close(H); }
+});
+
+test("P2-1 & P3-2: remintBindings explicit clearing, live-target validation, and residual bounding", () => {
+    const H = open();
+    try {
+        const S = "sess-remint-residual";
+        const stateWithBinding = createInitialState();
+        stateWithBinding.messageRefs.byRaw["h_aaaaaaaaaaaaaaaa_1"] = "m00002";
+        stateWithBinding.messageRefs.byRef["m00002"] = "h_aaaaaaaaaaaaaaaa_1";
+        stateWithBinding.remintBindings = {
+            "h_aaaaaaaaaaaaaaaa": "h_aaaaaaaaaaaaaaaa_1",
+            "h_deaddeaddeaddead": "h_deaddeaddeaddead_1", // unreferenced -> pruned by serializer
+        };
+        const kstateTurn1 = serializeKstateResidual(stateWithBinding);
+        const parsedTurn1 = JSON.parse(kstateTurn1) as { remintBindings?: Record<string, string> };
+        assert.deepEqual(parsedTurn1.remintBindings, {
+            "h_aaaaaaaaaaaaaaaa": "h_aaaaaaaaaaaaaaaa_1",
+        });
+
+        egressBlockAppend(H.db, S, [
+            { type: "I", blockId: "b1", snapshot: snap({ active: false }) },
+        ], kstateTurn1, 1_000);
+
+        const stateCleared = createInitialState();
+        const kstateTurn2 = serializeKstateResidual(stateCleared);
+        const prevKstate = egressBlockLastKstate(H.db, S);
+        assert.equal(remintBindingsChangedInResidual(prevKstate, kstateTurn2), true);
+
+        // Emit explicit sidecar update U so cold reload sees cleared bindings.
+        egressBlockAppend(H.db, S, [
+            { type: "U", blockId: "b1", snapshot: snap({ active: false }) },
+        ], kstateTurn2, 2_000);
+
+        const replay = egressBlockReplay(H.db, S, 2);
+        const overlay = rebuildEgressKstateOverlay(replay, []);
+        assert.ok("remintBindings" in overlay, "overlay must explicitly set remintBindings key to clear stale column values");
+        assert.equal(overlay["remintBindings"], undefined);
+
+        // Residual bounding (P3-2): >128 bindings are capped cleanly.
+        const bloated = createInitialState();
+        const bindings: Record<string, string> = {};
+        for (let i = 0; i < 200; i++) {
+            const base = `h_${String(i).padStart(16, "0")}`;
+            const target = `${base}_1`;
+            bindings[base] = target;
+            bloated.messageRefs.byRaw[target] = `m${String(i + 1).padStart(5, "0")}`;
+        }
+        bloated.remintBindings = bindings;
+        const bounded = JSON.parse(serializeKstateResidual(bloated)) as { remintBindings?: Record<string, string> };
+        assert.equal(Object.keys(bounded.remintBindings ?? {}).length, 128);
     } finally { close(H); }
 });
