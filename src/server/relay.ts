@@ -438,15 +438,19 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // request's cached leg-1 egress inner.
     const v1CountTokensEgress = typeof req.url === "string" && req.url.split("?")[0]?.endsWith("/v1internal:countTokens");
     let pendingV1ReplayInner: string | undefined;
-    const commitV1ContinuationReplay = (): void => {
-        if (v1CountTokensEgress || pendingV1ReplayInner === undefined) return;
+    let pendingV1LoopReplayInner: string | undefined;
+    let v1RebuiltRoundSent = false;
+    const commitV1ContinuationReplay = (fromLoopRebuild = false): void => {
+        const candidateBody = fromLoopRebuild ? pendingV1LoopReplayInner : pendingV1ReplayInner;
+        if (v1CountTokensEgress || candidateBody === undefined) return;
         const s = prepared;
-        if (s === null || s.isV1ContinuationReplay === true || !s.v1InboundFingerprint) return;
+        if (s === null || !s.v1InboundFingerprint) return;
+        if (!fromLoopRebuild && s.isV1ContinuationReplay === true) return;
         const fp = s.v1InboundFingerprint;
         const t = s.session.transient ??= {};
         const cache = t.v1ContinuationReplay ??= { byFp: {}, order: [] };
         cache.byFp[fp] = {
-            body: pendingV1ReplayInner,
+            body: candidateBody,
             at: Date.now(),
             requestFp: fp,
             model: s.model ?? s.google?.model,
@@ -468,6 +472,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             const oldest = cache.order.shift();
             if (oldest !== undefined) delete cache.byFp[oldest];
         }
+        if (fromLoopRebuild) pendingV1LoopReplayInner = undefined;
     };
     const v1Wrap = (b: string | Buffer): string | Buffer => {
         if (!v1Active || typeof b !== "string") return b;
@@ -831,30 +836,40 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     const ccMetaForResend = prepared?.commandcode?.meta;
     const zedMetaForResend = prepared?.zed?.meta;
     const wireTransform = compatProtocol || (steerCfg !== null && steerCfg.enabled) || compatDropPaths.length > 0 || v1Active || ccMetaForResend !== undefined || zedMetaForResend !== undefined
-        ? (b: Record<string, unknown>): Record<string, unknown> => {
+        ? (b: Record<string, unknown>, wtOpts?: { isSameRequestRetry?: boolean }): Record<string, unknown> => {
             let out = b;
             if (compatProtocol && compatRoles) applyCompatRolesJson(out, compatProtocol, compatRoles);
             if (steerCfg && steerCfg.enabled && steerProtocol) applyOutputSteeringJson(out, steerProtocol, steerCfg);
             if (compatDropPaths.length > 0) dropCompatFieldsJson(out, compatDropPaths);
-            // #3129 / P1-8: re-nest the rebuilt inner request into the CloudCode
-            // envelope. A compress-loop round-2+ re-request appends proxy tool
-            // calls/results, so strip any stale continuationToken from inner,
-            // generationConfig, and envelope meta before forwarding upstream.
+            // #3129 / P1-8 / P1-H: re-nest into the CloudCode envelope.
+            // - A round-1 blind truncation retry (`isSameRequestRetry && !v1RebuiltRoundSent`)
+            //   MUST keep any continuationToken in `out` / `v1Meta` verbatim so a
+            //   continuation leg retry re-issues the exact same leg.
+            // - A rebuilt round-2+ re-request (after proxy tool execution) appends
+            //   new tool calls/results, so strip stale continuationTokens and stage
+            //   `pendingV1LoopReplayInner` to commit once upstream accepts (2xx).
             if (v1Active) {
-                const cleanedInner: Record<string, unknown> = { ...out };
-                delete cleanedInner["continuationToken"];
-                delete cleanedInner["continuation_token"];
-                if (cleanedInner.generationConfig && typeof cleanedInner.generationConfig === "object" && !Array.isArray(cleanedInner.generationConfig)) {
-                    const gc = { ...(cleanedInner.generationConfig as Record<string, unknown>) };
-                    delete gc["continuationToken"];
-                    delete gc["continuation_token"];
-                    cleanedInner.generationConfig = gc;
+                if (wtOpts?.isSameRequestRetry === true && !v1RebuiltRoundSent) {
+                    out = wrapV1Internal(out, v1Meta);
+                } else {
+                    const cleanedInner: Record<string, unknown> = { ...out };
+                    delete cleanedInner["continuationToken"];
+                    delete cleanedInner["continuation_token"];
+                    if (cleanedInner.generationConfig && typeof cleanedInner.generationConfig === "object" && !Array.isArray(cleanedInner.generationConfig)) {
+                        const gc = { ...(cleanedInner.generationConfig as Record<string, unknown>) };
+                        delete gc["continuationToken"];
+                        delete gc["continuation_token"];
+                        cleanedInner.generationConfig = gc;
+                    }
+                    const cleanedMeta: Record<string, unknown> = { ...v1Meta };
+                    delete cleanedMeta["continuationToken"];
+                    delete cleanedMeta["continuation_token"];
+                    if (wtOpts?.isSameRequestRetry !== true) {
+                        v1RebuiltRoundSent = true;
+                        if (!v1CountTokensEgress) pendingV1LoopReplayInner = JSON.stringify(cleanedInner);
+                    }
+                    out = wrapV1Internal(cleanedInner, cleanedMeta);
                 }
-                const cleanedMeta: Record<string, unknown> = { ...v1Meta };
-                delete cleanedMeta["continuationToken"];
-                delete cleanedMeta["continuation_token"];
-                if (!v1CountTokensEgress) pendingV1ReplayInner = JSON.stringify(cleanedInner);
-                out = wrapV1Internal(cleanedInner, cleanedMeta);
             }
             if (ccMetaForResend !== undefined) out = rewrapCommandcodeBody(out, ccMetaForResend);
             if (zedMetaForResend !== undefined) out = rewrapZedEnvelope(out, zedMetaForResend);
@@ -2880,10 +2895,12 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 responseBody,
                 { core, config, messages: prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages, compressMessages: prepared.resolvedOriginalMessages ?? prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol, debug: opts.debug, refreshFolded, separatorSlots: () => loopSeparatorSlots, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` } },
                 parsedReq,
-                // #3280: egress goes out enveloped via wireTransform, so every
+                // #3280 / P1-H: egress goes out enveloped via wireTransform, so every
                 // round-2+ response comes back enveloped too — unwrap at the loop's
-                // single adoption point or parseStream sees no candidates.
-                { url: upstreamUrl, headers: reqHeaders, model: throttleModel, wireTransform, resign: applyResign, egress: (b) => runEgress(b, "loop", reqHeaders), responseStreamTransform: v1Active ? v1UnwrapStream : undefined },
+                // single adoption point or parseStream sees no candidates, and commit
+                // the rebuilt round-2+ inner on HTTP 2xx so any continuationToken
+                // minted by that round replays against the exact round-2+ body.
+                { url: upstreamUrl, headers: reqHeaders, model: throttleModel, wireTransform, onLoopFetchAccepted: v1Active ? ({ isSameRequestRetry }) => { if (!isSameRequestRetry) commitV1ContinuationReplay(true); } : undefined, resign: applyResign, egress: (b) => runEgress(b, "loop", reqHeaders), responseStreamTransform: v1Active ? v1UnwrapStream : undefined },
                 adapter,
                 systemPrompt,
                 clientAbort.signal,

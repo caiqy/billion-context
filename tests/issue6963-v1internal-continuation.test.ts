@@ -10,7 +10,7 @@ import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { findV1Continuation, spliceV1ContinuationInner } from "../src/v1internal.ts";
+import { findV1Continuation, spliceV1ContinuationInner, v1ContinuationRequestFingerprint } from "../src/v1internal.ts";
 import { createGoogleAdapter } from "../src/loop/index.ts";
 
 // #6963: Antigravity (CloudCode) continues a MAX_TOKENS-cut turn by resending
@@ -31,9 +31,9 @@ function sse(data: unknown): string {
     return `data: ${JSON.stringify(data)}\n\n`;
 }
 
-function gcr(text: string): Record<string, unknown> {
+function gcr(text: string, finishReason = "STOP"): Record<string, unknown> {
     return {
-        candidates: [{ index: 0, content: { role: "model", parts: [{ text }] }, finishReason: "STOP" }],
+        candidates: [{ index: 0, content: { role: "model", parts: [{ text }] }, finishReason }],
         usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 5, totalTokenCount: 105 },
     };
 }
@@ -529,4 +529,206 @@ test("#6963 H (P2-6): spliceV1ContinuationInner normalizes budget aliases and ad
     const parsedErr = JSON.parse(errEv!.rawChunk!.toString("utf8").replace(/^data:\s*/, "").trim()) as { error: { code: number; status: string } };
     assert.equal(parsedErr.error.code, 429);
     assert.equal(parsedErr.error.status, "RESOURCE_EXHAUSTED");
+});
+
+test("#6963 I (P1-H): fingerprint isolates generationConfig/tools while ignoring token & maxOutputTokens", () => {
+    const base = {
+        contents: [{ role: "user", parts: [{ text: "same prompt" }] }],
+        systemInstruction: { parts: [{ text: "sys" }] },
+        generationConfig: { temperature: 0.2, maxOutputTokens: 4096 },
+        tools: [{ functionDeclarations: [{ name: "a" }] }],
+    };
+    const sameLeg2 = {
+        ...base,
+        continuationToken: "tok-1",
+        generationConfig: { temperature: 0.2, max_output_tokens: 16384, continuation_token: "tok-gc" },
+    };
+    const diffTemp = {
+        ...base,
+        generationConfig: { temperature: 0.9, maxOutputTokens: 4096 },
+    };
+    const diffTools = {
+        ...base,
+        tools: [{ functionDeclarations: [{ name: "b" }] }],
+    };
+    assert.equal(
+        v1ContinuationRequestFingerprint(base),
+        v1ContinuationRequestFingerprint(sameLeg2),
+        "continuation leg differing only in token & maxOutputTokens must match fingerprint",
+    );
+    assert.notEqual(
+        v1ContinuationRequestFingerprint(base),
+        v1ContinuationRequestFingerprint(diffTemp),
+        "different temperature must NOT share continuation replay cache slot",
+    );
+    assert.notEqual(
+        v1ContinuationRequestFingerprint(base),
+        v1ContinuationRequestFingerprint(diffTools),
+        "different tools must NOT share continuation replay cache slot",
+    );
+});
+
+test("#6963 J (P1-H): round-2 tool re-request commits fresh replay cache for subsequent tok-2 leg", async () => {
+    const calls: Call[] = [];
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            const idx = calls.length;
+            calls.push({ path: req.url ?? "", raw });
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            if (idx === 0) {
+                res.write(sse(envelope({ ...gcr("part-1", "MAX_TOKENS"), continuationToken: "tok-r1" })));
+            } else if (idx === 1) {
+                res.write(sse(envelope({
+                    candidates: [{
+                        content: { role: "model", parts: [{ functionCall: { id: "call_st_2", name: "acp_status", args: {} } }] },
+                        finishReason: "STOP",
+                    }],
+                })));
+            } else if (idx === 2) {
+                res.write(sse(envelope({ ...gcr("part-2", "MAX_TOKENS"), continuationToken: "tok-r2" })));
+            } else {
+                res.write(sse(envelope(gcr("part-3-done"))));
+            }
+            res.end();
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    try {
+        const convId = "99887766-1111-4222-8333-444455556666";
+        const leg1 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId, tools: true }));
+        assert.equal(leg1.status, 200);
+        assert.match(leg1.text, /tok-r1/);
+
+        const leg2 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId, tools: true, maxOutputTokens: 8192, token: { location: "generationConfig", value: "tok-r1" } }));
+        assert.equal(leg2.status, 200);
+        assert.match(leg2.text, /tok-r2/, "round-2 MAX_TOKENS continuationToken must reach client");
+
+        const leg3 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId, tools: true, maxOutputTokens: 16384, token: { location: "generationConfig", value: "tok-r2" } }));
+        assert.equal(leg3.status, 200);
+        assert.match(leg3.text, /part-3-done/);
+        assert.equal(calls.length, 4);
+        const round2Sent = JSON.parse(calls[2]!.raw).request as { contents: unknown[] };
+        const leg3Sent = JSON.parse(calls[3]!.raw).request as { contents: unknown[]; generationConfig?: Record<string, unknown> };
+        assert.deepEqual(
+            leg3Sent.contents,
+            round2Sent.contents,
+            "P1-H: Leg 3 (tok-r2) must replay the exact round-2 post-tool contents, NOT stale Leg 1",
+        );
+        assert.equal(leg3Sent.generationConfig?.continuationToken, "tok-r2");
+    } finally {
+        proxy.close(); upstream.close();
+    }
+});
+
+test("#6963 K (P1-H): blind empty-EOF retry on a continuation leg preserves continuationToken", async () => {
+    const calls: Call[] = [];
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            const idx = calls.length;
+            calls.push({ path: req.url ?? "", raw });
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            if (idx === 0) {
+                res.write(sse(envelope({ ...gcr("leg1", "MAX_TOKENS"), continuationToken: "tok-retry-keep" })));
+            } else if (idx === 1) {
+                // Silent empty EOF triggers blind truncation retry
+            } else {
+                res.write(sse(envelope(gcr("leg2-recovered"))));
+            }
+            res.end();
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    try {
+        const convId = "88776655-1111-4222-8333-444455556666";
+        const leg1 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId, tools: true }));
+        assert.equal(leg1.status, 200);
+
+        const leg2 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId, tools: true, maxOutputTokens: 8192, token: { location: "generationConfig", value: "tok-retry-keep" } }));
+        assert.equal(leg2.status, 200);
+        assert.match(leg2.text, /leg2-recovered/);
+        assert.equal(calls.length, 3, "leg 2 empty EOF triggers 1 blind retry");
+        const retryBody = JSON.parse(calls[2]!.raw).request as { generationConfig?: Record<string, unknown> };
+        assert.equal(
+            retryBody.generationConfig?.continuationToken,
+            "tok-retry-keep",
+            "P1-H: blind truncation retry on round 1 must NOT strip continuationToken",
+        );
+    } finally {
+        proxy.close(); upstream.close();
+    }
+});
+
+test("#6963 L (P1-I): terminalExtra never leaks round-1 continuationToken across tool rounds AND 429 error frame never triggers blind retry", async () => {
+    const calls: Call[] = [];
+    let mode: "leak" | "rate429" = "leak";
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            const idx = calls.length;
+            calls.push({ path: req.url ?? "", raw });
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            if (mode === "leak") {
+                if (idx === 0) {
+                    res.write(sse(envelope({
+                        candidates: [{
+                            content: { role: "model", parts: [{ functionCall: { id: "call_st_leak", name: "acp_status", args: {} } }] },
+                            finishReason: "STOP",
+                        }],
+                        continuationToken: "tok-stale-round1",
+                    })));
+                } else {
+                    res.write(sse(envelope(gcr("clean-round2-stop"))));
+                }
+            } else {
+                res.write(`data: ${JSON.stringify({ error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "quota hit" } })}\n\n`);
+            }
+            res.end();
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    try {
+        const rLeak = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: "77665544-1111-4222-8333-444455556666", tools: true }));
+        assert.equal(rLeak.status, 200);
+        assert.match(rLeak.text, /clean-round2-stop/);
+        assert.doesNotMatch(rLeak.text, /tok-stale-round1/, "P1-I: round-1 continuationToken must NOT leak into round-2 completion");
+
+        mode = "rate429";
+        const callsBefore429 = calls.length;
+        const r429 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: "66554433-1111-4222-8333-444455556666", tools: true }));
+        assert.equal(r429.status, 200);
+        assert.equal(calls.length - callsBefore429, 1, "P1-I: structured 429 SSE error frame must NOT trigger blind truncation retry");
+        assert.match(r429.text, /RESOURCE_EXHAUSTED/, "original 429 RESOURCE_EXHAUSTED frame must reach client verbatim");
+    } finally {
+        proxy.close(); upstream.close();
+    }
 });

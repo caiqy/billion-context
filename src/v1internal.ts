@@ -199,10 +199,20 @@ function partsArrayOf(entry: Record<string, unknown>): unknown[] {
     return [];
 }
 
+function isFunctionResponsePart(part: unknown): boolean {
+    return part !== null && typeof part === "object" && (part as Record<string, unknown>).functionResponse !== undefined;
+}
+
 function hasFunctionResponsePart(entry: Record<string, unknown>): boolean {
     const parts = entry.parts;
     if (!Array.isArray(parts)) return false;
-    return parts.some((p) => p !== null && typeof p === "object" && (p as Record<string, unknown>).functionResponse !== undefined);
+    return parts.some(isFunctionResponsePart);
+}
+
+function stripOrphanedFunctionResponses(entry: Record<string, unknown>): Record<string, unknown> | undefined {
+    const keptParts = partsArrayOf(entry).filter((p) => !isFunctionResponsePart(p));
+    if (keptParts.length === 0) return undefined;
+    return { ...entry, parts: keptParts };
 }
 
 export function truncateV1ContentsForBudget(
@@ -224,7 +234,32 @@ export function truncateV1ContentsForBudget(
     const anchor = anchorIdx >= 0 ? all[anchorIdx] : undefined;
     const anchorTokens = anchor ? v1ContentTokens(anchor) : 0;
     if (anchor && anchorTokens > budget) {
-        // Pathological: the anchor alone exceeds the budget — nothing to shrink.
+        // P2-E: when the anchor alone exceeds the budget in a multi-turn
+        // conversation, drop the oversized anchor and salvage the most recent
+        // budget-fitting tail (keeping single-entry pathological payloads on
+        // the #6457 C local-413 path).
+        if (all.length > 1) {
+            const salvage: Array<Record<string, unknown>> = [];
+            let salvageTokens = 0;
+            for (let i = all.length - 1; i > anchorIdx; i--) {
+                const t = v1ContentTokens(all[i]);
+                if (salvageTokens + t > budget) break;
+                salvage.unshift(all[i]);
+                salvageTokens += t;
+            }
+            while (salvage.length > 0 && hasFunctionResponsePart(salvage[0]!)) salvage.shift();
+            if (salvage.length > 0) {
+                return { contents: salvage, truncated: true, fits: true };
+            }
+            const last = all[all.length - 1]!;
+            if ((last as { role?: unknown }).role === "user") {
+                const stripped = stripOrphanedFunctionResponses(last);
+                if (stripped && v1ContentTokens(stripped) <= budget) {
+                    return { contents: [stripped], truncated: true, fits: true };
+                }
+            }
+        }
+        // Pathological: a single giant entry (or every entry) exceeds the budget.
         return { contents: [anchor], truncated: true, fits: false };
     }
     const tailBudget = budget - anchorTokens;
@@ -249,28 +284,32 @@ export function truncateV1ContentsForBudget(
     } else {
         while (tail.length > 0 && hasFunctionResponsePart(tail[0]!)) tail.shift();
     }
-    // P2-4: if trimming the role collision dropped the trailing checkpoint user
-    // instruction (e.g. `[user anchor, giant model, user "write checkpoint NOW"]`
-    // where the middle model did not fit), preserve the latest user instruction
-    // by merging its parts into the user anchor (when both fit) or keeping the
-    // latest user instruction alone when it fits the budget.
+    // P2-4 / P2-D: if trimming the role collision dropped the trailing user
+    // checkpoint instruction (including a mixed user turn carrying both an
+    // orphaned functionResponse and trailing text instructions), strip any
+    // orphaned functionResponse parts and preserve the remaining user text by
+    // merging with the anchor (when both fit) or keeping it alone when it fits.
     if (
         anchor &&
         tail.length === 0 &&
         all.length - 1 > anchorIdx &&
         lastEntry !== undefined &&
-        (lastEntry as { role?: unknown }).role === "user" &&
-        !hasFunctionResponsePart(lastEntry)
+        (lastEntry as { role?: unknown }).role === "user"
     ) {
-        const merged: Record<string, unknown> = {
-            ...anchor,
-            parts: [...partsArrayOf(anchor), ...partsArrayOf(lastEntry)],
-        };
-        if (v1ContentTokens(merged) <= budget) {
-            return { contents: [merged], truncated: true, fits: true };
-        }
-        if (v1ContentTokens(lastEntry) <= budget) {
-            return { contents: [lastEntry], truncated: true, fits: true };
+        const cleanLast = hasFunctionResponsePart(lastEntry)
+            ? stripOrphanedFunctionResponses(lastEntry)
+            : lastEntry;
+        if (cleanLast !== undefined) {
+            const merged: Record<string, unknown> = {
+                ...anchor,
+                parts: [...partsArrayOf(anchor), ...partsArrayOf(cleanLast)],
+            };
+            if (v1ContentTokens(merged) <= budget) {
+                return { contents: [merged], truncated: true, fits: true };
+            }
+            if (v1ContentTokens(cleanLast) <= budget) {
+                return { contents: [cleanLast], truncated: true, fits: true };
+            }
         }
     }
     const result = anchor ? [anchor, ...tail] : tail;
@@ -309,16 +348,50 @@ export function findV1Continuation(meta: Record<string, unknown>, inner: Record<
     return undefined;
 }
 
-/** P1-8: stable fingerprint of the client's immutable continuation input
- *  (`contents` + `systemInstruction`), ignoring continuation tokens and
- *  maxOutputTokens so concurrent/interleaved requests in the same session
- *  never cross-contaminate each other's cached leg-1 egress inner. */
+function canonicalizeJson(value: unknown): unknown {
+    if (value === null || typeof value !== "object") return value;
+    if (Array.isArray(value)) return value.map(canonicalizeJson);
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(value as Record<string, unknown>).sort()) {
+        const v = (value as Record<string, unknown>)[k];
+        if (v !== undefined) out[k] = canonicalizeJson(v);
+    }
+    return out;
+}
+
+/** P1-8 / P1-H: stable fingerprint of ALL immutable client-supplied fields of
+ *  the continuation input (`contents`, `systemInstruction`, `tools`,
+ *  `toolConfig`, `safetySettings`, `sessionId`, `generationConfig` excluding
+ *  continuation token and `maxOutputTokens`/`max_output_tokens`, etc.). Two
+ *  requests differing in `temperature` / `thinkingConfig` / `tools` never
+ *  collide on the same slot, while continuation legs differing only in token
+ *  and output budget always hit. */
 export function v1ContinuationRequestFingerprint(inner: Record<string, unknown>): string {
-    const h = createHash("sha256");
-    h.update(JSON.stringify(inner.contents ?? null));
-    h.update("\0");
-    h.update(JSON.stringify(inner.systemInstruction ?? null));
-    return h.digest("hex").slice(0, 24);
+    const normalized: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(inner)) {
+        if (k === "continuationToken" || k === "continuation_token") continue;
+        if (k === "generationConfig" && v && typeof v === "object" && !Array.isArray(v)) {
+            const gc: Record<string, unknown> = {};
+            for (const [gk, gv] of Object.entries(v as Record<string, unknown>)) {
+                if (
+                    gk === "continuationToken" ||
+                    gk === "continuation_token" ||
+                    gk === "maxOutputTokens" ||
+                    gk === "max_output_tokens"
+                ) {
+                    continue;
+                }
+                if (gv !== undefined) gc[gk] = gv;
+            }
+            if (Object.keys(gc).length > 0) normalized[k] = gc;
+            continue;
+        }
+        if (v !== undefined) normalized[k] = v;
+    }
+    return createHash("sha256")
+        .update(JSON.stringify(canonicalizeJson(normalized)))
+        .digest("hex")
+        .slice(0, 24);
 }
 
 // Rebuild the continuation leg's inner from the cached minting-leg egress inner:

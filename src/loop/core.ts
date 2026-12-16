@@ -302,7 +302,11 @@ export interface RequestOptions {
      *  Applied to every outgoing body this loop re-sends — truncation retry,
      *  degraded retry, rebuilt rounds — so re-sent bodies carry the same
      *  compat the initial forward() applied. Returns the body to serialize. */
-    wireTransform?: (body: Record<string, unknown>) => Record<string, unknown>;
+    wireTransform?: (body: Record<string, unknown>, opts?: { isSameRequestRetry?: boolean }) => Record<string, unknown>;
+    /** P1-H: invoked right after a loop upstream fetch returns HTTP 2xx so
+     *  v1internal can commit a newly rebuilt round-2+ egress body for any
+     *  subsequent continuationToken leg minted by that round. */
+    onLoopFetchAccepted?: (opts: { isSameRequestRetry: boolean }) => void;
     /** #3280: ingress counterpart of wireTransform — applied to every
      *  loop-originated response stream at the single adoption point
      *  (adoptUpstream) so round-2+ consumers parse the STANDARD wire shape
@@ -580,12 +584,12 @@ export async function* runCompressLoop(
     // but one copy per request is enough signal for humans).
     const seenMarkers = new Set<string>();
 
-    const fetchUpstream = async (body: Record<string, unknown>) => {
+    const fetchUpstream = async (body: Record<string, unknown>, fetchOpts?: { isSameRequestRetry?: boolean }) => {
         // #1592-family seam forensics: remember the body actually sent so the
         // next usage settle can pair it with the previous one (LCP on miss).
         // #2131: also hand over the exact message count — bodies above the
         // forensics cap are stored clipped and parse to zero messages.
-        const wireObj = requestOptions.wireTransform ? requestOptions.wireTransform(body) : body;
+        const wireObj = requestOptions.wireTransform ? requestOptions.wireTransform(body, fetchOpts) : body;
         const requestModel = requestOptions.model ?? (typeof wireObj.model === "string" ? wireObj.model : undefined);
         // #816 family: a lone surrogate anywhere in the body (model-authored
         // text, pre-#816 persisted state) serializes as an unpaired \uXXXX
@@ -708,7 +712,11 @@ export async function* runCompressLoop(
     // the ACP_DUMP_SSE tee covers re-requests and retries, not just the first
     // response (the incident's round-2 death left no bytes on disk at all).
     let loopFetchSeq = 0;
-    const adoptUpstream = (respResult: { response: Response; clearTimer: () => void }): ReadableStream<Uint8Array> => {
+    const adoptUpstream = (
+        respResult: { response: Response; clearTimer: () => void },
+        isSameRequestRetry = false,
+    ): ReadableStream<Uint8Array> => {
+        requestOptions.onLoopFetchAccepted?.({ isSameRequestRetry });
         let body = respResult.response.body as ReadableStream<Uint8Array>;
         if (activeClearTimer) activeClearTimer();
         activeClearTimer = respResult.clearTimer;
@@ -924,6 +932,7 @@ export async function* runCompressLoop(
                 usage = {};
                 finishReason = undefined;
                 streamError = undefined;
+                streamErrorRaw = undefined;
                 sawDone = false;
                 suppressCompletion = false;
                 truncatedDone = false;
@@ -933,6 +942,17 @@ export async function* runCompressLoop(
                 unsignedThinkingOnWire = false;
                 sawSignedThinkingThisAttempt = false;
                 fwdBytes = 0;
+                // P1-I: continuation tokens belong solely to the final
+                // attempt/round that emitted them — clear stale token keys
+                // before each parse attempt so an earlier tool round or
+                // discarded retry never leaks a stale token into the final
+                // synthetic completion (while keeping other #1766 metadata).
+                if (terminalExtra) {
+                    const rest: Record<string, unknown> = { ...terminalExtra };
+                    delete rest["continuationToken"];
+                    delete rest["continuation_token"];
+                    terminalExtra = Object.keys(rest).length > 0 ? rest : undefined;
+                }
 
                 // round2-hold: round ≥ 2 is bili's OWN re-request — the client cannot
                 // replay it (round 1 already put its own bytes on the client's wire),
@@ -1119,6 +1139,11 @@ export async function* runCompressLoop(
                 // same retry, both shapes.
                 if (
                     (!sawDone || truncatedDone) &&
+                    // P1-I: a structured upstream error frame (e.g. Google/v1internal
+                    // 429 RESOURCE_EXHAUSTED carried in streamErrorRaw) is NOT a
+                    // silent network drop — forward it verbatim without re-hitting
+                    // the rate-limited upstream.
+                    streamErrorRaw === undefined &&
                     (!forwardedVisible && (!forwardedFraming || ctx.protocol === "openai" || ctx.protocol === "anthropic")) &&
                     calls.length === 0 &&
                     !(ctx.textProtocol && assistantText.length > 0) &&
@@ -1138,12 +1163,12 @@ export async function* runCompressLoop(
                         // was emitted), so the body must stay byte-identical — rebuilding
                         // it would shift prompt-cache leading-edge markers and break
                         // prefix cache reuse on the re-fetch.
-                        const respResult = await fetchUpstream(roundBody);
+                        const respResult = await fetchUpstream(roundBody, { isSameRequestRetry: true });
                         if (!respResult.response.body) {
                             respResult.clearTimer();
                             throw new UpstreamHttpError(respResult.response.status, "(empty response body)", 1);
                         }
-                        currentUpstream = adoptUpstream(respResult);
+                        currentUpstream = adoptUpstream(respResult, true);
                         settleAttemptUsage();
                         continue;
                     } catch (e) {

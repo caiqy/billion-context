@@ -337,3 +337,38 @@ test("#6457 F (P2-4): tight budget preserves trailing checkpoint user instructio
     const serialized = JSON.stringify(res.contents[0]!.parts);
     assert.match(serialized, /write a checkpoint NOW/, "latest checkpoint instruction must not be shifted away");
 });
+
+test("#6457 G (P2-D): mixed trailing user(functionResponse + text) strips orphaned functionResponse and preserves checkpoint text", () => {
+    const contents = [
+        { role: "user", parts: [{ text: "initial task" }] },
+        { role: "model", parts: [{ functionCall: { name: "read", args: { path: "big" } } }, { text: "x".repeat(4000) }] },
+        {
+            role: "user",
+            parts: [
+                { functionResponse: { name: "read", response: { output: "ok" } } },
+                { text: "WRITE CHECKPOINT SUMMARY NOW" },
+            ],
+        },
+    ];
+    const res = truncateV1ContentsForBudget(contents, 60);
+    assert.equal(res.truncated, true);
+    assert.equal(res.fits, true);
+    assert.equal(res.contents.length, 1);
+    const serialized = JSON.stringify(res.contents[0]!.parts);
+    assert.match(serialized, /WRITE CHECKPOINT SUMMARY NOW/, "P2-D: trailing text instruction must survive mixed user turn");
+    assert.doesNotMatch(serialized, /functionResponse/, "P2-D: orphaned functionResponse must be stripped when its call was dropped");
+});
+
+test("#6457 H (P2-E): multi-turn conversation with oversized anchor drops anchor and salvages compact recent tail", () => {
+    const contents = [
+        { role: "user", parts: [{ text: "GIANT_ANCHOR_" + "A".repeat(20_000) }] },
+        { role: "model", parts: [{ text: "compact recent reply" }] },
+        { role: "user", parts: [{ text: "compact checkpoint prompt" }] },
+    ];
+    const res = truncateV1ContentsForBudget(contents, 100);
+    assert.equal(res.truncated, true);
+    assert.equal(res.fits, true, "P2-E: multi-turn giant anchor must salvage compact tail instead of forcing local 413");
+    assert.equal(res.contents.length, 2);
+    assert.match(JSON.stringify(res.contents), /compact checkpoint prompt/);
+    assert.doesNotMatch(JSON.stringify(res.contents), /GIANT_ANCHOR_/);
+});
