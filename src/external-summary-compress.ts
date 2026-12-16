@@ -1,4 +1,4 @@
-import { collectBlockContent } from "acp-kernel";
+import { applyRemintBindings, collectBlockContent } from "acp-kernel";
 import { blockContentSnapshot } from "./session.js";
 import { buildCompressSystemPrompt, parseCompressInput, type ParsedRange } from "./compress-tool.js";
 import { messageTimestampSections } from "./external-summary-surface.js";
@@ -66,7 +66,8 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
     if (breaker) return compressResult(`[Compression FAILED: external summary requests paused. Nothing compressed.]${breaker}`, "refused", 0);
     const state = ctx.session.state;
     const revision = ctx.session.revisionEpoch;
-    const messages = (ctx.compressMessages ?? ctx.messages).map((message) => {
+    const resolvedMessages = applyRemintBindings(ctx.compressMessages ?? ctx.messages, state);
+    const messages = resolvedMessages.map((message) => {
         const notes = imagePlaceholders(message);
         return notes.length > 0 ? { ...message, text: `${message.text ?? ""}\n${notes.join(" ")}` } : message;
     });
@@ -83,19 +84,25 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
     const before = new Map(state.blocks.map((block) => [block.blockId, block]));
     const source = messages.map((message) => ({ ...message, text:
         `[${state.messageRefs.byRaw[message.id] ?? message.id}] ${message.text ?? ""}` }));
+    const sourceIdSet = new Set(source.map((message) => message.id));
     for (const [index, range] of parsed.ranges.entries()) {
         const blocks = preview.state.blocks.filter((candidate) => candidate.summary === probes[index].summary
             && before.get(candidate.blockId)?.summary !== candidate.summary);
         if (blocks.length === 0) continue;
         hasProbeChanges = true;
+        let missingDirect = false;
         const content = blocks.map((block) => {
+            if (!before.has(block.blockId) && block.directMessageIds.some((id) => !sourceIdSet.has(id))) {
+                missingDirect = true;
+                return "";
+            }
             const collected = collectBlockContent(state, block, source, { full: false }).text;
             if (collected.trim()) return collected;
             // An inline-restored block may no longer have originals in the wire view.
             const cached = blockContentSnapshot(ctx.session.blockContents, block);
             return cached?.one?.text ?? cached?.full?.text ?? "";
         }).join("\n\n");
-        if (!content.trim()) continue;
+        if (missingDirect || !content.trim()) continue;
         const covered = new Set(blocks.flatMap((block) => block.effectiveMessageIds));
         const directBlockIds = new Set(blocks.flatMap((block) => block.directBlockIds));
         const reference = JSON.stringify({

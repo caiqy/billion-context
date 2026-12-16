@@ -131,7 +131,7 @@
 //   "warn"   — compute + log only, no rewrite.
 //   "repair" — rewrite block ids (default).
 import { createHash } from "node:crypto";
-import { defaultCountTokens, type CoreMessage } from "acp-kernel";
+import { baseIdOf, defaultCountTokens, type CoreMessage } from "acp-kernel";
 import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 // Deep kernel import (same convention as src/storage/ingest.ts): the thinking
 // forms live in ONE place — kernel/src/wire/demoted-thinking.ts FORMS.
@@ -2624,10 +2624,26 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         // "already seen live", so remint leaves them and prune strips them as
         // covered. From this pass on the kernel maintains lastPassIds itself.
         const prior = new Set(session.state?.lastPassIds ?? []);
+        const staleBindings = (session.state as { remintBindings?: Record<string, string> })?.remintBindings;
+        let bindingsChanged = false;
+        const nextBindings = staleBindings ? { ...staleBindings } : undefined;
         for (const targets of plan.claims.values()) {
-            for (const newId of targets) prior.add(newId);
+            for (const newId of targets) {
+                prior.add(newId);
+                if (nextBindings) {
+                    const base = baseIdOf(newId);
+                    if (Object.prototype.hasOwnProperty.call(nextBindings, base)) {
+                        delete nextBindings[base];
+                        bindingsChanged = true;
+                    }
+                }
+            }
         }
         (session.state as { lastPassIds?: string[] }).lastPassIds = [...prior];
+        if (bindingsChanged && nextBindings) {
+            (session.state as { remintBindings?: Record<string, string> }).remintBindings =
+                Object.keys(nextBindings).length > 0 ? nextBindings : undefined;
+        }
     }
 
     // `foldAnchors` grew one entry per id ever covered and was never

@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, storeCoveredOriginals, viableRanges, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
+import { applyRemintBindings, collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, storeCoveredOriginals, viableRanges, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
 import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
@@ -1623,7 +1623,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // so the gate sees the real post-wrap size (identical arithmetic to the
         // old post-commit honesty note, just evaluated before the state lands).
         {
-            const view = ctx.compressMessages ?? ctx.messages;
+            const view = applyRemintBindings(ctx.compressMessages ?? ctx.messages, res.state);
             const byRaw = res.state.messageRefs?.byRaw;
             let messagesById: Map<string, CoreMessage> | undefined;
             for (const b of res.state.blocks) {
@@ -1706,7 +1706,10 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // Leaf blocks have no active nested children, so both kernel paths
         // emit byte-identical text — persist a single copy in that case
         // (#401: the duplicate was 50% of blockContents bytes on disk).
-        const contentSource = ctx.messages.length > 0 ? ctx.messages : (ctx.compressMessages ?? ctx.messages);
+        const contentSource = applyRemintBindings(
+            ctx.messages.length > 0 ? ctx.messages : (ctx.compressMessages ?? ctx.messages),
+            res.state,
+        );
         for (const b of res.state.blocks) {
             if (beforeIds.has(b.blockId)) continue;
             const full = collectBlockContent(res.state, b, contentSource, { full: true });
@@ -1729,7 +1732,8 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         if (ccrEnabled(ctx.session)) {
             const newBlocks = res.state.blocks.filter((b) => !beforeIds.has(b.blockId));
             if (newBlocks.length > 0) {
-                adoptContentStore(ctx.session, storeCoveredOriginals(contentStoreOf(ctx.session), ctx.compressMessages ?? ctx.messages, res.state, newBlocks.map((b) => b.blockId), defaultCountTokens));
+                const ccrSource = applyRemintBindings(ctx.compressMessages ?? ctx.messages, res.state);
+                adoptContentStore(ctx.session, storeCoveredOriginals(contentStoreOf(ctx.session), ccrSource, res.state, newBlocks.map((b) => b.blockId), defaultCountTokens));
             }
         }
         // #1995 review ④ host-side image-note footer + the #2748 net-benefit

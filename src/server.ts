@@ -2136,6 +2136,11 @@ export type Prepared = {
      *  text (collectBlockContent reads message text by id); processedMessages
      *  has compressed messages replaced with placeholders → empty content. */
     originalMessages: CoreMessage[];
+    /** #6057 / #8135 (P0-2): authoritative pre-prune, pre-tag-render message
+     *  view after reconcile-live-ids reminting. Preflight summary extraction,
+     *  compress/CCR/decompress fallback, and compaction archive use this view
+     *  so reminted ids resolve 1:1 against state.messageRefs and block coverage. */
+    resolvedOriginalMessages?: CoreMessage[];
     /** #4241: set when the snapshot-render lane REPLACED the view this turn
      *  (renderMsgs !== inbound msgs, reference-checked): the outbound's ground
      *  truth is the SERVER-rendered transcript (summary anchors + store rows),
@@ -4753,7 +4758,7 @@ export async function preflightCompressIfNeeded(
     // #5974: when the corrective pass below folds nothing, its probe rebuild IS the final outbound — reuse it instead of paying for another prepare over a multi-MB body.
     let pendingRebuild: Prepared | undefined;
     try {
-        result = await preflightCompress(preflightDeps, prepared.originalMessages);
+        result = await preflightCompress(preflightDeps, prepared.resolvedOriginalMessages ?? prepared.originalMessages);
         // #5974 (#4543-①): view-vs-reconstruction convergence. The walk's fit exit judges on its own blind processTurn(originalMessages) view, which can undershoot the full-pipeline reconstruction — fold-reconcile id churn re-enters unfolded mass the two pipelines disagree about. When the fresh rebuild measures over the window while the view exited early-fit with foldable mass left, run ONE corrective second pass seeded with the measured divergence as its exit bar: the fit judgment is forced through the post-reconstruction single source of truth (issue expectation clause ②). Bounded: the divergence must clear max(10K tok, 2% of window), unknown-baseline sessions keep their legacy upper-bound regime (#553), and a corrective pass that folds nothing falls through unchanged to the arms below.
         if (result.compressedRanges > 0 && !unknownBaseline && result.failure === undefined && result.rangesRemaining > 0) {
             const probe = await runPrepare(true);
@@ -4785,7 +4790,7 @@ export async function preflightCompressIfNeeded(
                     ...preflightDeps,
                     viewDeltaCorrection: divergence,
                     measureWireTokens: correctiveMeter?.measure,
-                }, prepared.originalMessages);
+                }, prepared.resolvedOriginalMessages ?? prepared.originalMessages);
                 // Phase 1 exited early-fit (failure undefined), so phase 2's verdicts are strictly newer.
                 result.compressedRanges += corrective.compressedRanges;
                 result.savedTokens += corrective.savedTokens;

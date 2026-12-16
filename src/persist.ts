@@ -33,7 +33,7 @@ import { recordRequestedMode } from "./storage/runtime-status.js";
 import { VERSION } from "./version.js";
 import { createStorageCodec, parseEncryptionKey } from "./encrypt.js";
 import { PersistEpermAlert } from "./persist-eperm.js";
-import { createInitialState, defaultCountTokens, prune, type CompressionState, type CoreMessage, type MessageContentStore } from "acp-kernel";
+import { applyRemintBindings, createInitialState, defaultCountTokens, prune, type CompressionState, type CoreMessage, type MessageContentStore } from "acp-kernel";
 import { markDirty } from "./session.js";
 import { validCostUsd } from "./billing.js";
 import { mergeState } from "./state-hydration.js";
@@ -4936,7 +4936,7 @@ function boundedFoldedSnapshot(session: Session): CoreMessage[] | undefined {
     if (!msgs || msgs.length === 0) return undefined;
     const budget = persistTailTokens();
     if (budget === 0) return undefined;
-    let view = prune(msgs, session.state);
+    let view = prune(applyRemintBindings(msgs, session.state), session.state);
     let total = 0;
     for (const m of view) total += defaultCountTokens(m.text ?? "");
     if (total > budget) {

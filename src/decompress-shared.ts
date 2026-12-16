@@ -1,4 +1,5 @@
 import {
+    applyRemintBindings,
     blockDocs,
     collectBlockContent,
     markBlockRestoredInline,
@@ -231,7 +232,7 @@ export function resolveDecompress(
         body = view.text;
         count = view.count;
     } else {
-        const collected = collectBlockContent(ctx.session.state, block, ctx.compressMessages ?? ctx.messages, { full });
+        const collected = collectBlockContent(ctx.session.state, block, applyRemintBindings(ctx.compressMessages ?? ctx.messages, ctx.session.state), { full });
         body = collected.text || block.summary;
         count = collected.count;
     }
@@ -418,7 +419,7 @@ function resolveDecompressRange(args: Record<string, unknown>, ctx: ProxyToolCtx
     // deterministic across both sources.
     const store = contentStoreOf(ctx.session);
     const viewById = new Map<string, CoreMessage>();
-    for (const m of ctx.compressMessages ?? ctx.messages) {
+    for (const m of applyRemintBindings(ctx.compressMessages ?? ctx.messages, state)) {
         if (pickedSet.has(m.id)) viewById.set(m.id, m);
     }
     for (const { raw, num } of cov.raws) {

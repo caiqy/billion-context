@@ -1,4 +1,5 @@
 import {
+    applyRemintBindings,
     BLOCKED_REF,
     countMessageTokens,
     defaultCountTokens,
@@ -1855,7 +1856,8 @@ export function deterministicDigest(entries: DigestEntry[], startRef: string, en
     return `${marker} ${"x".repeat(pad)}`;
 }
 
-export async function preflightCompress(deps: PreflightDeps, messages: CoreMessage[]): Promise<PreflightResult> {
+export async function preflightCompress(deps: PreflightDeps, rawMessages: CoreMessage[]): Promise<PreflightResult> {
+    let messages = applyRemintBindings(rawMessages, deps.session.state);
     const limit = deps.config.modelContextLimit;
     // #1843 dual-channel accounting: fold decisions run on the TEXT channel —
     // text estimate vs `target − imageReserve`. Algebraically the same firing
@@ -2861,14 +2863,20 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     // BiliMessage sidecars the kernel never sees); consumed child
                     // blocks render through the kernel from the original state.
                     // Byte-identical to the walk's renderer below.
-                    const idxById = new Map(messages.map((m, i) => [m.id, i]));
+                    const extractMessages = applyRemintBindings(messages, deps.session.state);
+                    const idxById = new Map(extractMessages.map((m, i) => [m.id, i]));
                     const byRaw = deps.session.state?.messageRefs?.byRaw;
                     const parts: string[] = [];
                     const droppedParts: string[] = [];
+                    const missingDirectIds: string[] = [];
                     for (const id of planned.directMessageIds) {
                         const i = idxById.get(id);
-                        if (i === undefined) { droppedParts.push(`message ${id} not found in current messages`); continue; }
-                        const m = messages[i];
+                        if (i === undefined) {
+                            missingDirectIds.push(id);
+                            droppedParts.push(`message ${id} not found in current messages`);
+                            continue;
+                        }
+                        const m = extractMessages[i];
                         let text = m.text ?? "";
                         const notes = imagePlaceholdersForSummary(m, byRaw?.[m.id]);
                         if (notes.length > 0) {
@@ -2885,6 +2893,11 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                                         ? "assistant reasoning"
                                         : m.role;
                         parts.push(`[${label}]\n${text}`);
+                    }
+                    if (missingDirectIds.length > 0) {
+                        deps.log("warn", `[preflight] range ${skipKey}: refusing incomplete summary — ${missingDirectIds.length}/${planned.directMessageIds.length} direct message(s) missing from resolved view (${missingDirectIds.slice(0, 3).join(", ")})`);
+                        noteSkip(`${skipKey}: ${missingDirectIds.length} direct message(s) missing from resolved view`);
+                        continue;
                     }
                     for (const nid of planned.directBlockIds) {
                         const nb = deps.session.state.blocks.find((b) => b.blockId === nid);
@@ -3083,14 +3096,20 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         // live in BiliMessage sidecars); consumed child blocks
                         // render through the kernel as summaries — byte-identical
                         // to the walk's renderer.
-                        const idxById = new Map(messages.map((m, i) => [m.id, i]));
+                        const extractMessages = applyRemintBindings(messages, deps.session.state);
+                        const idxById = new Map(extractMessages.map((m, i) => [m.id, i]));
                         const byRaw = deps.session.state?.messageRefs?.byRaw;
                         const parts: string[] = [];
                         const droppedParts: string[] = [];
+                        const missingDirectIds: string[] = [];
                         for (const id of planned.directMessageIds) {
                             const i = idxById.get(id);
-                            if (i === undefined) { droppedParts.push(`message ${id} not found in current messages`); continue; }
-                            const m = messages[i];
+                            if (i === undefined) {
+                                missingDirectIds.push(id);
+                                droppedParts.push(`message ${id} not found in current messages`);
+                                continue;
+                            }
+                            const m = extractMessages[i];
                             let text = m.text ?? "";
                             const notes = imagePlaceholdersForSummary(m, byRaw?.[m.id]);
                             if (notes.length > 0) {
@@ -3107,6 +3126,11 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                                             ? "assistant reasoning"
                                             : m.role;
                             parts.push(`[${label}]\n${text}`);
+                        }
+                        if (missingDirectIds.length > 0) {
+                            deps.log("warn", `[preflight] range ${skipKey}: refusing incomplete summary — ${missingDirectIds.length}/${planned.directMessageIds.length} direct message(s) missing from resolved view (${missingDirectIds.slice(0, 3).join(", ")})`);
+                            noteSkip(`${skipKey}: ${missingDirectIds.length} direct message(s) missing from resolved view`);
+                            continue;
                         }
                         for (const nid of planned.directBlockIds) {
                             const nb = deps.session.state.blocks.find((b) => b.blockId === nid);
@@ -3477,19 +3501,25 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                 // Direct raw messages render host-side: #781 image notes live in BiliMessage
                 // sidecars the kernel never sees. Consumed child blocks render through the
                 // kernel from the original state so they stay summaries.
-                const idxById = new Map(messages.map((m, i) => [m.id, i]));
+                const extractMessages = applyRemintBindings(messages, deps.session.state);
+                const idxById = new Map(extractMessages.map((m, i) => [m.id, i]));
                 // #1995: summary notes carry the ref so the fold's own text
                 // points at the restore channel (decompress imageRef).
                 const byRaw = deps.session.state?.messageRefs?.byRaw;
                 const parts: string[] = [];
                 const droppedParts: string[] = [];
+                const missingDirectIds: string[] = [];
                 // #2383: parallel to `parts` — the digest's input, collected only
                 // in the emergency regime so the LLM path stays byte-identical.
                 const entries: DigestEntry[] = [];
                 for (const id of planned.directMessageIds) {
                     const i = idxById.get(id);
-                    if (i === undefined) { droppedParts.push(`message ${id} not found in current messages`); continue; }
-                    const m = messages[i];
+                    if (i === undefined) {
+                        missingDirectIds.push(id);
+                        droppedParts.push(`message ${id} not found in current messages`);
+                        continue;
+                    }
+                    const m = extractMessages[i];
                     let text = m.text ?? "";
                     const notes = imagePlaceholdersForSummary(m, byRaw?.[m.id]);
                     if (notes.length > 0) {
@@ -3507,6 +3537,11 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                                 : m.role;
                     parts.push(`[${label}]\n${text}`);
                     if (emergencyFold) entries.push({ ref: maps.idxToRef.get(i) ?? "?", label, text });
+                }
+                if (missingDirectIds.length > 0) {
+                    deps.log("warn", `[preflight] range ${skipKey}: refusing incomplete summary — ${missingDirectIds.length}/${planned.directMessageIds.length} direct message(s) missing from resolved view (${missingDirectIds.slice(0, 3).join(", ")})`);
+                    noteSkip(`${skipKey}: ${missingDirectIds.length} direct message(s) missing from resolved view`);
+                    continue;
                 }
                 for (const nid of planned.directBlockIds) {
                     const nb = deps.session.state.blocks.find((b) => b.blockId === nid);

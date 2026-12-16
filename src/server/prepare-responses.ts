@@ -1,6 +1,6 @@
 import http from "node:http";
 import type { AbsorbConfig, CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts, RenderStrategy } from "acp-kernel";
-import { defaultCountTokens, buildBlockOpsSystemPrompt, renderNudgeText, viableRanges } from "acp-kernel";
+import { applyRemintBindings, defaultCountTokens, buildBlockOpsSystemPrompt, renderNudgeText, viableRanges } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
 import { coreToResponses, injectResponsesDeveloperMessage, type BiliMessage, type ResponseInputItem, type ResponsesProjection, type ResponsesRequestBody } from "acp-kernel/wire";
 import type { CompressReasoningConfig } from "../reasoning-drop.js";
@@ -146,6 +146,7 @@ export async function prepareResponses(
     // text later. Empty on the overwhelming majority of turns.
     let separatorSlots: SeparatorSlot[] = [];
     let originalMessages: CoreMessage[] = [];
+    let resolvedOriginalMessages: CoreMessage[] = [];
     let judgeBaseline: readonly CoreMessage[] | undefined;
     let nudge: NudgeDecision | undefined;
     let nudgeOutcome: Prepared["nudgeOutcome"];
@@ -623,6 +624,9 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // so the model-visible ref == the recorded flow rid.
         const turn = core.planTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags, contentStore: contentStoreOf(session) });
         session.state = turn.state;
+        resolvedOriginalMessages = renderMsgs === msgs
+            ? (turn.resolvedOriginalMessages ?? originalMessages)
+            : applyRemintBindings(originalMessages, turn.state);
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
         if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
         adoptContentStore(session, turn.contentStore);
@@ -746,9 +750,9 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // already consumed. Skipped on a compaction-generation request (trigger/prompt
         // form) so that turn cannot eat an unrelated pending marker.
         if (compactForm === undefined) {
-            applyCompactionArchive(session, activeBefore, new Set(msgs.map((m) => m.id)), log);
+            applyCompactionArchive(session, activeBefore, new Set(resolvedOriginalMessages.map((m) => m.id)), log);
         }
-        reapOrphansLogged(session, msgs, log, sessionId);
+        reapOrphansLogged(session, resolvedOriginalMessages, log, sessionId);
         // #7398 all-lanes (ruling 7439-4): serve this turn's outbound core
         // from the egress op-log before the item rebuild — the recorded bytes
         // are this session's server truth. Compaction-generation turns
@@ -1124,6 +1128,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         session,
         processedMessages,
         originalMessages,
+        resolvedOriginalMessages: resolvedOriginalMessages.length > 0 ? resolvedOriginalMessages : originalMessages,
         judgeBaseline,
         ...(separatorManifest !== undefined ? { separatorManifest } : {}),
         responsesProjection,
