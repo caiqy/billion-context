@@ -33,8 +33,9 @@
 | 本地补丁主题 | 追踪的上游 PR / Issue | 主要涉及文件 | 退役条件（满足即 drop，采用官方） |
 |---|---|---|---|
 | Gemini `thoughtSignature` 纳入 turn-integrity INV1 锚点 | PR `#7915`（Issue `#7913` / `#7977`） | `kernel/src/turn-integrity.ts`, `kernel/src/unit-projection.ts` | 官方合入 `#7915`/`#7914` 或等效 turn-integrity 签名锚点修复 |
-| 重建 Google model content 首个 `functionCall` 兜底签名 + `WC-027` | PR `#6888`（Issue `#7251`） | `kernel/src/wire/google.ts`, `tests/wire-contract*.ts` | 官方合入 `#6888` 或等效 wire 出口兜底签名 |
-| `lastPassIds` / `remintBindings` 持久化 + `prune` 签名批 backstop（含冷重启与 signed `thought`/`text` 加固） | Issue `#8135` / `#8137` | `kernel/src/instance-reid.ts`, `compress.ts`, `prune.ts`, `sync.ts`, `types.ts`, `pipeline.ts`, `src/state-hydration.ts`, `src/storage/egress-block.ts` | 官方合入 `#8135` 修复（核对冷重启无 `lastPassIds` 与 signed `thought`/`text` 边界，覆盖即全量退役） |
+| 重建 Google model content 首个 `functionCall` 兜底签名 + `WC-029`（原 `WC-027` 顺延） | PR `#6888`（Issue `#7251`） | `kernel/src/wire/google.ts`, `tests/wire-contract*.ts` | 官方合入 `#6888` 或等效 wire 出口兜底签名 |
+| `lastPassIds` / `remintBindings` 持久化 + `prune` 签名批 backstop + 整块回放误 remint 保护 + `applyCompression`/`statusReport` 投影（含冷重启与 signed `thought`/`text` 加固） | Issue `#8135` / `#8137` / `#6057` | `kernel/src/instance-reid.ts`, `compress.ts`, `prune.ts`, `report.ts`, `sync.ts`, `types.ts`, `pipeline.ts`, `src/state-hydration.ts`, `src/storage/egress-block.ts` | 官方合入 `#8135` 与 `#6057` 修复（核对整块回放保护、冷重启无 `lastPassIds` 与 signed `thought`/`text` 边界，覆盖即全量退役） |
+| Antigravity 原生 `<CONTEXT_SUMMARY>` compact 回放前 rebase 旧折叠 + `WC-028` | PR `#8713`（Issue `#8711`） | `src/server/prepare-google.ts`, `src/v1internal.ts`, `tests/issue3129-v1internal.test.ts`, `tests/wire-contract*.ts` | 官方合入 `#8713` 或等效 Antigravity compact 回放 rebase 修复 |
 | `-xhigh` 后缀、Gemini-4 / CloudCode 1M 窗口识别与 `v1internal` `continuationToken` 续传重放 | PR `#7576`, PR `#6969`（Issue `#7860` / `#6963`） | `src/registry.ts`, `src/config.ts`, `src/v1internal.ts`, `src/session.ts`, `src/server/handle.ts`, `src/server/relay.ts` | 官方分别合入窗口识别或续传重放后按项退役 |
 | `v1internal` 顶层 `error` 帧透传 & thinking 剥离重试收紧至 HTTP 400 | PR `#6966`（Issue `#6964`） | `src/v1internal.ts`, `src/loop/core.ts` | 官方合入 `#6966` 或等效修复 |
 | `v1internal` 将 `custom_agent` 纳入主循环管理 | PR `#8186`（Issue `#8184`） | `src/v1internal.ts` | 官方合入 `#8186` |
