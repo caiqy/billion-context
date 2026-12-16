@@ -562,15 +562,15 @@ function collectProtectedSignedBatchIndices(
       g.hasDroppedSignedPart &&
       g.hasSurvivingUnsignedCall &&
       !g.hasSurvivingSignedPart;
-    // P2-5: even when a signed ordinary text part survives, dropping the signed
-    // leading functionCall while keeping an unsigned sibling call violates
-    // WC-028 (first functionCall must carry a signature unless preceded by a
-    // signed thought). Keep the dropped signed call + paired tool-results.
+    // P2-5 / P2-F: unified with WC-028 / WC-029 — dropping a signed leading
+    // functionCall while keeping an unsigned sibling violates the leading-call
+    // signature requirement even if a signed text or signed thought part
+    // survives. Preserve the dropped signed call + paired tool-results so the
+    // real signature stays intact without falling back to bypass.
     const missingCallSignedAnchor =
       g.hasDroppedSignedCall &&
       g.hasSurvivingUnsignedCall &&
-      !g.hasSurvivingSignedCall &&
-      !g.hasSurvivingSignedThought;
+      !g.hasSurvivingSignedCall;
     if (missingAnySignedAnchor || missingCallSignedAnchor) {
       const signedToKeep = missingAnySignedAnchor
         ? g.droppedSignedIndices

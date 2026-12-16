@@ -392,11 +392,10 @@ export function signLeadingFunctionCall(
   if (opts?.signing !== true && !SIGNING_GEMINI_MODEL.test(model)) return parts;
   const head = parts.findIndex((p) => p.functionCall !== undefined);
   if (head < 0) return parts;
-  // P2-5: a signed thought block or an already-signed leading functionCall
-  // satisfies the turn signature anchor; a signed ordinary text part alone
-  // does NOT satisfy WC-028's leading-call requirement, so an unsigned head
-  // functionCall after signed text still receives the bypass signature without
-  // mutating any already-signed part (KDD #10).
+  // P2-5 / P2-F: unified with WC-028, WC-029 & issue3939 byte-stability:
+  // a signed leading functionCall OR a signed thought part satisfies the
+  // turn's thought-signature anchor; signed ordinary text alone does NOT.
+  // Never mutate an already-signed part (KDD #10).
   if (hasSignature(parts[head]!)) return parts;
   if (parts.some((p) => p.thought === true && hasSignature(p))) return parts;
   const out = parts.slice();

@@ -1920,6 +1920,9 @@ const emergencyTruncateNode: PipelineNode = {
     const latch = storedLatch.filter((entry) => entry.ref !== BLOCKED_REF);
     const liveRefs = new Set<string>();
     for (const m of io.messages) {
+      // P1-G (KDD #10): never replay or retain an old emergency-truncate clip
+      // against a signature-verified ordinary text part.
+      if (m.signedTextVerbatim === true) continue;
       const ref = io.state.messageRefs.byRaw[m.id];
       if (ref !== undefined && ref !== BLOCKED_REF) liveRefs.add(ref);
     }
@@ -1929,6 +1932,7 @@ const emergencyTruncateNode: PipelineNode = {
     if (latch.length > 0) {
       const byRef = new Map(latch.map((e) => [e.ref, e.text]));
       messages = io.messages.map((m) => {
+        if (m.signedTextVerbatim === true) return m;
         const ref = io.state.messageRefs.byRaw[m.id];
         const clipped =
           ref !== undefined && ref !== BLOCKED_REF ? byRef.get(ref) : undefined;

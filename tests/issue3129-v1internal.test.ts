@@ -743,3 +743,72 @@ test("v1internal preflight summarization wraps the summary request in the v1inte
         upstream.close();
     }
 });
+
+test("P1-F: first-sight <CONTEXT_SUMMARY> with 0 prior blocks records v1CompactedSummaryFp so later folds in same generation never reset", async () => {
+    const upstream = http.createServer((_req, res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(`data: ${JSON.stringify({ response: { candidates: [{ content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 200, candidatesTokenCount: 10 } } })}\n\n`);
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    try {
+        const convId = "c0d1f1ed-1111-4222-8333-444455556666";
+        const summaryTurn = {
+            role: "user",
+            parts: [{ text: "\x3cCONTEXT_SUMMARY\x3e\nThe following is a summary of the conversation history that has been truncated to fit within the context window:\n\nThis summary was generated at 12:00.\nPrior summary generation 1.\n\x3c/CONTEXT_SUMMARY\x3e" }],
+        };
+        const base = v1Request({ convId, tools: true });
+        const req1 = {
+            ...base,
+            request: {
+                ...base.request,
+                contents: [summaryTurn, { role: "user", parts: [{ text: "Continue work." }] }],
+            },
+        };
+        const r1 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", req1);
+        assert.equal(r1.status, 200);
+        const session = getSession(convId);
+        assert.ok(
+            typeof session.metadata.v1CompactedSummaryFp === "string" && session.metadata.v1CompactedSummaryFp.length === 16,
+            "first sight of <CONTEXT_SUMMARY> must stamp v1CompactedSummaryFp even with 0 prior blocks",
+        );
+        const fpAfterFirst = session.metadata.v1CompactedSummaryFp;
+        // Now simulate a new block created later in the same compacted generation
+        // whose covered ids happen to be absent on a subsequent resend of the
+        // SAME summary generation — must NOT misclassify as a new compaction!
+        session.state.blocks.push({
+            blockId: "b1",
+            tier: 1,
+            summary: "new fold in same generation",
+            directMessageIds: ["h_deadbeef00000001", "h_deadbeef00000002"],
+            directBlockIds: [],
+            effectiveMessageIds: ["h_deadbeef00000001", "h_deadbeef00000002"],
+            effectiveTokens: 400,
+            summaryTokens: 20,
+            active: true,
+            createdAt: Date.now(),
+        });
+        const req2 = {
+            ...base,
+            request: {
+                ...base.request,
+                contents: [
+                    summaryTurn,
+                    { role: "model", parts: [{ text: "ack" }] },
+                    { role: "user", parts: [{ text: "next step" }] },
+                ],
+            },
+        };
+        const r2 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", req2);
+        assert.equal(r2.status, 200);
+        assert.equal(session.metadata.v1CompactedSummaryFp, fpAfterFirst);
+        assert.equal(session.state.blocks.length, 1, "same <CONTEXT_SUMMARY> generation must NOT trigger a second compaction reset");
+    } finally {
+        proxy.close();
+        upstream.close();
+    }
+});

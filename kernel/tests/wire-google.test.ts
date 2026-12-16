@@ -607,8 +607,10 @@ test("signLeadingFunctionCall: only an unsigned model content on a signing targe
   assert.equal(signLeadingFunctionCall([head, sib])[0], head);
   assert.equal(signLeadingFunctionCall([head, sib], { model: "gemini-2.5-pro" })[0], head);
   assert.equal(signLeadingFunctionCall([signedHead, sib], { signing: true })[0], signedHead);
+  // P2-F: unified with WC-028, WC-029 & issue3939 byte-stability — signed
+  // thought satisfies the turn signature anchor without mutating unsigned head.
   assert.equal(signLeadingFunctionCall([signedThought, head], { signing: true })[1], head);
-  // P2-5: signed ordinary text alone does NOT satisfy WC-028's leading call anchor.
+  // P2-5: signed ordinary text alone does NOT satisfy WC-028/WC-029's anchor.
   const signedText: GooglePart = { text: "plain", thoughtSignature: "SIG-TXT" };
   assert.deepEqual(signLeadingFunctionCall([signedText, head, sib], { signing: true }), [
     signedText,

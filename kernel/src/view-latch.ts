@@ -84,6 +84,12 @@ export function applyViewLatch(io: NodeIO, ctx?: PipelineContext): NodeIO {
   let latchedTransform = false;
 
   for (const m of pre) {
+    // P1-G (KDD #10): signature-verified ordinary text must pass through
+    // verbatim — never replay a stale pre-upgrade latch rewrite/hide over it.
+    if (m.signedTextVerbatim === true) {
+      out.push(m);
+      continue;
+    }
     if (!m.id || m.id.startsWith(RETRIEVED_ID_PREFIX)) {
       const t = post.get(m.id!);
       if (t) out.push(t);

@@ -379,3 +379,48 @@ test("P1-7: signed ordinary text stays byte-exact across independent HTTP histor
         "signed ordinary text must NEVER be mutated with an <acp> tag on replay (KDD #10 / P1-7)",
     );
 });
+
+test("P1-G: stale emergencyTruncateLatch and viewLatches NEVER rewrite signedTextVerbatim on replay (KDD #10)", () => {
+    const core = createCore();
+    const cfg = defaultConfig(200_000);
+    const originalSigned = "SIGNED_ORDINARY_TEXT_" + "Q".repeat(6000);
+    const inbound: GoogleRequestBody = {
+        contents: [
+            { role: "user", parts: [{ text: "first turn" }] },
+            { role: "model", parts: [{ text: originalSigned, thoughtSignature: "SIG-LATCH" }] },
+            { role: "user", parts: [{ text: "follow up" }] },
+        ],
+    };
+    const { msgs } = googleToCore(inbound);
+    const signedCore = msgs[1]!;
+    const init = core.processTurn({ messages: msgs, state: createInitialState(), config: cfg, tokenCount: 500 });
+    const signedRef = init.state.messageRefs.byRaw[signedCore.id]!;
+    assert.ok(signedRef, "signed ordinary text has a ref");
+
+    // Simulate a state migrated from an older build carrying both a stale
+    // emergencyTruncateLatch clip AND a stale viewLatches rewrite/hide for signedRef.
+    const pollutedState = {
+        ...init.state,
+        emergencyTruncateLatch: [{ ref: signedRef, text: "STALE_CLIPPED_TEXT" }],
+        viewLatches: { [signedRef]: { text: "STALE_VIEW_LATCH_TEXT" } },
+    };
+    const replay = core.processTurn({
+        messages: msgs,
+        state: pollutedState,
+        config: cfg,
+        tokenCount: 500,
+        renderTags: "all",
+    });
+    const rebuilt = coreToGoogle(replay.messages as typeof msgs, { model: "gemini-4-neon-xhigh" });
+    const modelParts = rebuilt.find((c) => c.role === "model")!.parts;
+    assert.deepEqual(
+        modelParts,
+        [{ text: originalSigned, thoughtSignature: "SIG-LATCH" }],
+        "P1-G: neither emergencyTruncateLatch nor viewLatches may mutate signedTextVerbatim",
+    );
+    assert.equal(
+        replay.state.emergencyTruncateLatch,
+        undefined,
+        "stale emergencyTruncateLatch entry for signedTextVerbatim must be evicted",
+    );
+});

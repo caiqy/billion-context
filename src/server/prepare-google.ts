@@ -348,9 +348,13 @@ export async function prepareGoogle(
                     log("warn", `[${sessionId}] ${detail}`);
                     markNativeCompactionBoundary(session);
                     reconcileNativeCompactionBoundary(session);
-                    session.metadata.v1CompactedSummaryFp = summaryFp;
-                    markDirty(session);
                 }
+                // P1-F: unconditionally register this <CONTEXT_SUMMARY>
+                // generation on first sight (even when 0 old blocks needed a
+                // reset) so later same-generation turns after new folds never
+                // misclassify the same summary frame as a brand-new compaction.
+                session.metadata.v1CompactedSummaryFp = summaryFp;
+                markDirty(session);
             }
         }
         // #3756 snapshot render: the outbound prefix renders from the unified

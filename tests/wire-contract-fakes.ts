@@ -732,7 +732,12 @@ export function validateAntigravitySignatures(body: unknown): string[] {
             continue;
         }
         const lead = content.parts.find((p: unknown) => isPlainObject(p) && p.functionCall);
-        if (lead && !lead.thoughtSignature) out.push(`WC-028 contents[${i}]: missing thoughtSignature on first functionCall`);
+        const signedThought = content.parts.some(
+            (p: unknown) => isPlainObject(p) && p.thought === true && typeof p.thoughtSignature === "string" && p.thoughtSignature.length > 0,
+        );
+        if (lead && !(typeof lead.thoughtSignature === "string" && lead.thoughtSignature.length > 0) && !signedThought) {
+            out.push(`WC-028 contents[${i}]: missing thoughtSignature on first functionCall`);
+        }
     }
     return out;
 }
@@ -771,17 +776,20 @@ function validateGoogleBody(body: unknown, model?: string): string[] {
             });
         });
     }
-    // WC-029: Gemini 3+ requires the leading functionCall of every model
-    // content to be signed; judged only in conversations that carry
-    // signatures, and satisfied by a signature on any part of that content.
+    // WC-029: unified with WC-028 & signLeadingFunctionCall — Gemini 3+
+    // requires either the leading functionCall OR a thought part in the same
+    // model content to carry a thoughtSignature (signed ordinary text alone
+    // does NOT satisfy it).
     if (!claudeWire && Array.isArray(body.contents) && JSON.stringify(body.contents).includes('"thoughtSignature"')) {
         body.contents.forEach((content, i) => {
             if (!isPlainObject(content) || content.role !== "model" || !Array.isArray(content.parts)) return;
             const parts = content.parts.filter(isPlainObject);
             const head = parts.findIndex((part) => part.functionCall !== undefined);
             if (head < 0) return;
-            const signed = parts.some((part) => typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0);
-            if (!signed) out.push(`WC-029 contents[${i}].parts[${head}]: leading functionCall of a model content carries no thoughtSignature — Gemini 3+ 400s "Function call is missing a thought_signature"`);
+            const lead = parts[head]!;
+            const signedLead = typeof lead.thoughtSignature === "string" && lead.thoughtSignature.length > 0;
+            const signedThought = parts.some((part) => part.thought === true && typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0);
+            if (!signedLead && !signedThought) out.push(`WC-029 contents[${i}].parts[${head}]: leading functionCall of a model content carries no thoughtSignature — Gemini 3+ 400s "Function call is missing a thought_signature"`);
         });
     }
     if (!Array.isArray(body.tools)) return out;

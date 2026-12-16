@@ -7,7 +7,7 @@ import { prune } from "../src/prune.js";
 import { applyRemintBindings, remintCoveredLiveIdsWithBindings } from "../src/instance-reid.js";
 import { collectBlockContent } from "../src/decompress.js";
 import { buildStatusReport } from "../src/report.js";
-import { coreToGoogle } from "../src/wire/google.js";
+import { coreToGoogle, googleToCore, type GoogleRequestBody } from "../src/wire/google.js";
 import type { BiliMessage } from "../src/wire/bili-message.js";
 import type { CompressionBlock, CoreMessage } from "../src/types.js";
 
@@ -995,6 +995,37 @@ describe("issue #8135: remint persistence across turns & prune signed-lead backs
     const modelParts = wire.find((c) => c.role === "model")!.parts;
     const firstCall = modelParts.find((p) => p.functionCall !== undefined);
     assert.equal(firstCall?.thoughtSignature, "SIG-CALL-A", "real signature preserved on leading functionCall");
+
+    // P2-F: same batch when a signed thought ALSO survives — signedCallA must
+    // still be protected so WC-028/WC-029 keep the real call signature intact.
+    const rawWithThought: GoogleRequestBody = {
+      contents: [
+        { role: "user", parts: [{ text: "start" }] },
+        {
+          role: "model",
+          parts: [
+            { thought: true, text: "thinking", thoughtSignature: "SIG-THOUGHT" },
+            { functionCall: { id: "c1", name: "read_file", args: { path: "a" } }, thoughtSignature: "SIG-CALL-A" },
+            { functionCall: { id: "c2", name: "read_file", args: { path: "b" } } },
+          ],
+        },
+        {
+          role: "user",
+          parts: [
+            { functionResponse: { id: "c1", name: "read_file", response: { ok: true } } },
+            { functionResponse: { id: "c2", name: "read_file", response: { ok: true } } },
+          ],
+        },
+      ],
+    };
+    const { msgs: thoughtMsgs } = googleToCore(rawWithThought);
+    const thoughtCallA = thoughtMsgs.find((m) => m.contentType === "tool-call" && m.toolCallId === "c1")!;
+    const st2 = createInitialState();
+    st2.blocks.push(activeBlock("b1", [thoughtCallA.id]));
+    const pruned2 = prune(thoughtMsgs, st2);
+    const rebuilt2 = coreToGoogle(pruned2 as typeof thoughtMsgs, { model: "gemini-4-neon-xhigh" });
+    const firstCall2 = rebuilt2.find((c) => c.role === "model")!.parts.find((p) => p.functionCall !== undefined);
+    assert.equal(firstCall2?.thoughtSignature, "SIG-CALL-A", "P2-F: real signature preserved on leading functionCall even when signed thought survives");
   });
 
   it("P0-A (counterexample A): unknown opening prompt + same-order full repeat NEVER swallows latest user turn", () => {
