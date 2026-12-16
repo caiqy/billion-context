@@ -131,7 +131,7 @@
 //   "warn"   — compute + log only, no rewrite.
 //   "repair" — rewrite block ids (default).
 import { createHash } from "node:crypto";
-import { baseIdOf, defaultCountTokens, type CoreMessage } from "acp-kernel";
+import { applyRemintBindings, baseIdOf, defaultCountTokens, type CoreMessage } from "acp-kernel";
 import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 // Deep kernel import (same convention as src/storage/ingest.ts): the thinking
 // forms live in ONE place — kernel/src/wire/demoted-thinking.ts FORMS.
@@ -1861,6 +1861,13 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     if (covered.size === 0) {
         resetFoldDriftState(session);
         return { kind: "noop", missing: 0, claims: 0, byPos: 0, byTool: 0, byTwin: 0, bySim: 0, byOrder: 0, byNorm: 0, byTurn: 0, byImage: 0, byShape: 0, reaped: 0, unmatched: 0, expectedRetired: 0 };
+    }
+    // P2-C: align inbound messages onto the session's post-remint identity
+    // space before drift detection and zombie reaping so live reminted `_1`
+    // ids are recognized as present AND preserved in `liveRawIds` when
+    // reapDestroyedSubstrate prunes refs.
+    if (session.state) {
+        msgs = applyRemintBindings(msgs, session.state);
     }
     // #2202: auxiliary side-requests (title-gen, WebSearch refinement — #1075)
     // share the conversation id but do not carry the conversation. Reconciling

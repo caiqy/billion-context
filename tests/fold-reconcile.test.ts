@@ -20,10 +20,11 @@ import {
     wordBagDigest,
 } from "../src/fold-reconcile.ts";
 import { simhashHex } from "../src/affinity-simhash.ts";
-import { defaultCountTokens } from "acp-kernel";
+import { createCore, defaultCountTokens, defaultConfig } from "acp-kernel";
 import type { CoreMessage } from "acp-kernel";
 import { responsesToCore, openaiToCore, anthropicToCore, googleToCore } from "acp-kernel/wire";
-import type { Session } from "../src/session.ts";
+import { getSession, type Session } from "../src/session.ts";
+import { executeAnthropicProxyTool } from "../src/stream.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { conflictEventsOf } from "../src/conflict-watch.js";
 
@@ -1694,4 +1695,109 @@ test("wordBagDigest: non-negative double-safe, order-independent, edit-sensitive
     // Empty bag is its own value (seeded at 1), never aliased by the mix.
     assert.equal(wordBagDigest(""), 1);
     assert.equal(wordBagDigest("   []{}   "), 1, "no word tokens digests as the empty bag");
+});
+
+test("P2-C: reconcileFoldCoverage reaping preserves live reminted _1 refs when inbound messages carry bare raw ids", () => {
+    const bareDup = "h_1111111111111111";
+    const remintedDup = `${bareDup}_1`;
+    const zombieIds = Array.from({ length: 6 }, (_, i) => `h_999999999999000${i}`);
+    const liveOthers = Array.from({ length: 12 }, (_, i) => `h_22222222222200${String(i).padStart(2, "0")}`);
+    const session = getSession(`p2c-reap-remint-${Date.now()}`);
+    session.state.blocks.push({
+        blockId: "b1",
+        tier: 1,
+        summary: "zombie summary",
+        directMessageIds: [...zombieIds],
+        directBlockIds: [],
+        effectiveMessageIds: [...zombieIds],
+        effectiveTokens: 500,
+        summaryTokens: 20,
+        active: true,
+        createdAt: 1,
+    });
+    session.state.remintBindings = { [bareDup]: remintedDup };
+    session.state.messageRefs.byRaw[remintedDup] = "m00099";
+    session.state.messageRefs.byRef["m00099"] = remintedDup;
+    for (let i = 0; i < liveOthers.length; i++) {
+        const ref = `m${String(i + 1).padStart(5, "0")}`;
+        session.state.messageRefs.byRaw[liveOthers[i]!] = ref;
+        session.state.messageRefs.byRef[ref] = liveOthers[i]!;
+    }
+    const seedMsgs: CoreMessage[] = [
+        ...zombieIds.map((id, i) => ({ id, role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant", contentType: "text" as const, text: `zombie-${i}` })),
+        ...liveOthers.map((id, i) => ({ id, role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant", contentType: "text" as const, text: `live-${i}` })),
+        { id: bareDup, role: "user", contentType: "text", text: "reminted live duplicate" },
+    ];
+    // Seed anchors/backbone with b1 present, then send 3 distinct follow-up passes with b1 absent to trigger genuine zombie reaping.
+    reconcileFoldCoverage(session, seedMsgs, { mode: "repair" });
+    const baseWithoutZombie: CoreMessage[] = [
+        ...liveOthers.map((id, i) => ({ id, role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant", contentType: "text" as const, text: `live-${i}` })),
+        { id: bareDup, role: "user", contentType: "text", text: "reminted live duplicate" },
+    ];
+    let outcome = reconcileFoldCoverage(session, baseWithoutZombie, { mode: "repair" });
+    for (let p = 1; p <= 4 && outcome.reaped === 0; p++) {
+        const nextPass: CoreMessage[] = [
+            ...baseWithoutZombie,
+            { id: `h_333333333333000${p}`, role: "user", contentType: "text", text: `follow-up turn ${p} after rewrite` },
+        ];
+        outcome = reconcileFoldCoverage(session, nextPass, { mode: "repair" });
+    }
+    assert.equal(outcome.reaped, 1, "zombie block b1 should be reaped");
+    assert.equal(
+        session.state.messageRefs.byRaw[remintedDup],
+        "m00099",
+        "reaping must NOT prune live reminted _1 ref when inbound wire carries bare id",
+    );
+    assert.equal(session.state.messageRefs.byRef["m00099"], remintedDup);
+});
+
+test("P1-E: compress caches intact originals from ctx.compressMessages even when ctx.messages was truncated", () => {
+    const core = createCore();
+    const cfg = { ...defaultConfig(100_000), preserveRecentMessages: 2, protectTailTokens: 50 };
+    const session = getSession(`p1e-stream-full-original-${Date.now()}`);
+    const fullText = "ORIGINAL_UNTRUNCATED_PAYLOAD_" + "X".repeat(6000);
+    const truncatedText = "ORIGINAL_UNTRUNCATED_...[truncated]";
+    const tailPad = "tail-payload ".repeat(300);
+    const rawMsgs: CoreMessage[] = [
+        { id: "h_a000000000000001", role: "user", contentType: "text", text: "start" },
+        { id: "h_a000000000000002", role: "assistant", contentType: "text", text: fullText },
+        { id: "h_a000000000000003", role: "user", contentType: "text", text: "mid" },
+        { id: "h_a000000000000004", role: "assistant", contentType: "text", text: `tail-1 ${tailPad}` },
+        { id: "h_a000000000000005", role: "user", contentType: "text", text: `tail-2 ${tailPad}` },
+        { id: "h_a000000000000006", role: "assistant", contentType: "text", text: `tail-3 ${tailPad}` },
+        { id: "h_a000000000000007", role: "user", contentType: "text", text: `tail-4 ${tailPad}` },
+        { id: "h_a000000000000008", role: "assistant", contentType: "text", text: `tail-5 ${tailPad}` },
+        { id: "h_a000000000000009", role: "user", contentType: "text", text: `tail-6 ${tailPad}` },
+    ];
+    const turn = core.processTurn({ messages: rawMsgs, state: session.state, config: cfg, tokenCount: 5000 });
+    session.state = turn.state;
+    const ref2 = session.state.messageRefs.byRaw["h_a000000000000002"]!;
+    const ref3 = session.state.messageRefs.byRaw["h_a000000000000003"]!;
+    const truncatedView = turn.messages.map((m) =>
+        m.id === "h_a000000000000002" ? { ...m, text: truncatedText } : m,
+    );
+    const res = executeAnthropicProxyTool(
+        "compress",
+        { content: `${ref2}–${ref3} summary\nThis is a complete summary covering the compressed original payload without truncation.` },
+        {
+            core,
+            session,
+            config: cfg,
+            messages: truncatedView,
+            compressMessages: rawMsgs,
+            log: () => {},
+        },
+    );
+    assert.equal(session.state.blocks.length, 1, `compress must create 1 block: ${res.text}`);
+    const b1 = session.state.blocks[0]!;
+    const cached = session.blockContents.get(b1.blockId);
+    assert.ok(cached, "new block must be cached");
+    assert.ok(
+        cached.full.text.includes(fullText),
+        "cached blockContents.full must preserve untruncated original from ctx.compressMessages",
+    );
+    assert.ok(
+        !cached.full.text.includes("[truncated]"),
+        "cached blockContents.full must NOT store emergency-truncated text from ctx.messages",
+    );
 });

@@ -1706,10 +1706,15 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // Leaf blocks have no active nested children, so both kernel paths
         // emit byte-identical text — persist a single copy in that case
         // (#401: the duplicate was 50% of blockContents bytes on disk).
-        const contentSource = applyRemintBindings(
-            ctx.messages.length > 0 ? ctx.messages : (ctx.compressMessages ?? ctx.messages),
-            res.state,
-        );
+        // P1-E: prefer ctx.compressMessages (the un-truncated pre-transform
+        // original view) over ctx.messages (which may carry emergencyTruncate /
+        // ccr-store / render-refs mutations) so cached blockContents.full/one
+        // always preserve intact originals for later decompress (#3982).
+        const rawContentSource =
+            ctx.compressMessages && ctx.compressMessages.length > 0
+                ? ctx.compressMessages
+                : ctx.messages;
+        const contentSource = applyRemintBindings(rawContentSource, res.state);
         for (const b of res.state.blocks) {
             if (beforeIds.has(b.blockId)) continue;
             const full = collectBlockContent(res.state, b, contentSource, { full: true });
