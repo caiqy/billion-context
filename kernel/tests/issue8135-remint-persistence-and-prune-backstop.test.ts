@@ -4,6 +4,8 @@ import { createCore } from "../src/compress.js";
 import { createInitialState } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
 import { prune } from "../src/prune.js";
+import { applyRemintBindings } from "../src/instance-reid.js";
+import { buildStatusReport } from "../src/report.js";
 import { coreToGoogle } from "../src/wire/google.js";
 import type { BiliMessage } from "../src/wire/bili-message.js";
 import type { CompressionBlock, CoreMessage } from "../src/types.js";
@@ -419,5 +421,148 @@ describe("issue #8135: remint persistence across turns & prune signed-lead backs
       "covered signed thought part must be kept when an unsigned same-wireIndex call survives",
     );
     assert.ok(pruned.some((m) => m.id === HASH_B));
+  });
+
+  it("whole-block echo guard prevents reminting folded history after a short pass overwrote lastPassIds", () => {
+    const core = createCore();
+    const state = createInitialState();
+    const b1Ids = [
+      "h_1000000000000001",
+      "h_1000000000000002",
+      "h_1000000000000003",
+      "h_1000000000000004",
+    ];
+    state.blocks.push(activeBlock("b1", b1Ids));
+    // Simulate a short interleaved request that overwrote lastPassIds with 2 unrelated messages.
+    state.lastPassIds = ["h_9999999999999991", "h_9999999999999992"];
+
+    const fullHistory: BiliMessage[] = [
+      user(USER0, "open"),
+      user(b1Ids[0]!, "old-1"),
+      user(b1Ids[1]!, "old-2"),
+      user(b1Ids[2]!, "old-3"),
+      user(b1Ids[3]!, "old-4"),
+      user(HASH_C, "recent"),
+    ];
+    const out = core.processTurn({
+      messages: fullHistory,
+      state,
+      config: defaultConfig(200_000),
+      tokenCount: 4000,
+    });
+    assert.equal(
+      out.state.remintBindings,
+      undefined,
+      "whole-block replay must NOT be reminted into remintBindings",
+    );
+    for (const id of b1Ids) {
+      assert.ok(
+        !out.messages.some((m) => m.id === id || m.id === `${id}_1`),
+        `folded echo ${id} must stay pruned by b1 instead of escaping via _1 remint`,
+      );
+    }
+
+    // Negative gate: a single isolated duplicate from that same 4-message block MUST still remint.
+    const isolated = core.processTurn({
+      messages: [user(USER0, "open"), user(b1Ids[0]!, "old-1"), user(HASH_C, "recent")],
+      state,
+      config: defaultConfig(200_000),
+      tokenCount: 4000,
+    });
+    assert.equal(
+      isolated.state.remintBindings?.[b1Ids[0]!],
+      `${b1Ids[0]!}_1`,
+      "single isolated duplicate from a multi-message block must still remint",
+    );
+  });
+
+  it("applyCompression and statusReport resolve reminted refs against pre-remint host originalMessages (#6057)", () => {
+    const core = createCore();
+    const state = createInitialState();
+    state.messageRefs.byRaw[HASH_A] = "m00001";
+    state.messageRefs.byRef["m00001"] = HASH_A;
+    state.blocks.push(activeBlock("b1", [HASH_A]));
+    state.lastPassIds = [USER0];
+
+    const filler = "x".repeat(400);
+    const preRemintMessages: BiliMessage[] = [
+      user(USER0, "open " + filler),
+      user(HASH_A, "repeated-live " + filler),
+      user(HASH_B, "middle " + filler),
+      user(HASH_C, "tail " + filler),
+    ];
+    const cfg = {
+      ...defaultConfig(200_000),
+      preserveRecentMessages: 1,
+      preserveRecentTokens: 0,
+      compress: {
+        ...defaultConfig(200_000).compress,
+        minCompressRange: 1,
+        minSummaryLength: 1,
+      },
+    };
+    const turn = core.processTurn({
+      messages: preRemintMessages,
+      state,
+      config: cfg,
+      tokenCount: 2000,
+    });
+    const remintedRef = turn.state.messageRefs.byRaw[`${HASH_A}_1`];
+    const midRef = turn.state.messageRefs.byRaw[HASH_B];
+    assert.ok(remintedRef && midRef, "reminted message and neighbor must have refs");
+
+    // buildStatusReport receives pre-remint host originalMessages (exact relay.ts shape):
+    // must NOT flag reminted refs as "refs unresolvable".
+    const report = buildStatusReport(
+      turn.state,
+      turn.messages,
+      (t) => Math.ceil(t.length / 4),
+      {
+        scope: "uncompressed",
+        config: cfg,
+        originalMessages: preRemintMessages,
+      },
+    );
+    assert.ok(
+      !report.includes("refs unresolvable"),
+      `statusReport must resolve reminted refs against pre-remint originalMessages:\n${report}`,
+    );
+
+    // applyCompression receives pre-remint host originalMessages: must succeed cleanly.
+    const applied = core.applyCompression({
+      state: turn.state,
+      messages: preRemintMessages,
+      config: cfg,
+      ranges: [
+        {
+          startRef: remintedRef!,
+          endRef: midRef!,
+          summary: "compressed reminted span",
+        },
+      ],
+    });
+    assert.equal(applied.result.errors.length, 0, JSON.stringify(applied.result.errors));
+    assert.equal(applied.result.blocksCreated, 1);
+
+    // Idempotency check on applyRemintBindings (including chained bindings HASH -> HASH_1 -> HASH_2).
+    const chainedState = createInitialState();
+    chainedState.remintBindings = {
+      [HASH_A]: `${HASH_A}_1`,
+      [`${HASH_A}_1`]: `${HASH_A}_2`,
+    };
+    const once = applyRemintBindings(
+      [user(HASH_A, "a"), user(`${HASH_A}_1`, "b")],
+      chainedState,
+    );
+    assert.deepEqual(
+      once.map((m) => m.id),
+      [`${HASH_A}_1`, `${HASH_A}_2`],
+    );
+    const twice = applyRemintBindings(once, chainedState);
+    assert.deepEqual(
+      twice.map((m) => m.id),
+      [`${HASH_A}_1`, `${HASH_A}_2`],
+      "applyRemintBindings must be strictly idempotent on already-reminted arrays",
+    );
   });
 });

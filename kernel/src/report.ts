@@ -9,6 +9,7 @@ import {
   summaryBlockIdOf,
 } from "./prune.js";
 import { tierActionHint } from "./compress.js";
+import { applyRemintBindings } from "./instance-reid.js";
 import {
   COMPRESS_EXCHANGE_KEEP_RECENT,
   collectAgedCompressCallIds,
@@ -281,12 +282,14 @@ export function buildStatusReport(
   );
 
   if (scope === "uncompressed") {
+    const orig = options.originalMessages
+      ? applyRemintBindings(options.originalMessages, state)
+      : undefined;
     if (view === "messages") {
       // #7536: BLOCKED compress rows in the drill-down must read the same
       // way the fold gate judges them — aged receipts fold when a range
       // spans them, the newest few are working memory (kernel #4348).
       const cfg = options.config;
-      const orig = options.originalMessages;
       const blockedInfo =
         cfg && orig
           ? {
@@ -310,7 +313,7 @@ export function buildStatusReport(
       state,
       countTokens,
       options.config,
-      options.originalMessages,
+      orig,
     );
   }
 

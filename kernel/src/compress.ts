@@ -1,5 +1,8 @@
 import { assignRefs, BLOCKED_REF, highestUsedIndex, indexToRef, refForRaw, refToIndex } from "./refs.js";
-import { remintCoveredLiveIdsWithBindings } from "./instance-reid.js";
+import {
+  applyRemintBindings,
+  remintCoveredLiveIdsWithBindings,
+} from "./instance-reid.js";
 import { prune } from "./prune.js";
 import { syncBlocks } from "./sync.js";
 import { advanceSurvival, activeBlocks, blockById } from "./state.js";
@@ -421,9 +424,16 @@ export function createCore(ports: Ports = {}): CompressionCore {
   const timestampsOn = ports.timestamps === true;
 
   function applyCompression(
-    input: ApplyCompressionInput,
+    rawInput: ApplyCompressionInput,
   ): ApplyCompressionResult {
-    const state: CompressionState = cloneState(input.state);
+    const state: CompressionState = cloneState(rawInput.state);
+    // #6057: align pre-remint host message arrays with state.remintBindings so
+    // reminted refs resolve identically in applyCompression and processTurn.
+    const resolvedMessages = applyRemintBindings(rawInput.messages, state);
+    const input: ApplyCompressionInput =
+      resolvedMessages === rawInput.messages
+        ? rawInput
+        : { ...rawInput, messages: resolvedMessages };
     // #816 family: a model-authored summary can carry an unpaired surrogate
     // half — e.g. the model copies a literal \uXXXX escape out of tool output
     // into the tool-call argument, and JSON.parse of that argument yields a
@@ -1713,8 +1723,11 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
     // #3236: screening must judge on the exact array class applyCompression
     // runs on — the host's applyView when provided, else the pre-prune
     // original (#2663 integritySource), else the view itself.
+    const applyView = io.effects.applyView
+      ? applyRemintBindings(io.effects.applyView, io.state)
+      : undefined;
     const screenArray =
-      io.effects.applyView ?? io.effects.originalMessages ?? io.messages;
+      applyView ?? io.effects.originalMessages ?? io.messages;
     const contextRanges = buildCompressibleRanges(
       io.messages,
       io.state,

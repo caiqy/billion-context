@@ -91,6 +91,103 @@ function bindingSlotOrder(base: string, root: string): number {
   return Number.MAX_SAFE_INTEGER;
 }
 
+/** Whole-block echo guard: when a stateless host resumes sending full history
+ *  after a short/interleaved pass overwrote `lastPassIds`, every message of an
+ *  already-folded active block reappears together in `messages`. Those are
+ *  verbatim echoes of the folded block, never fresh duplicate utterances —
+ *  reminting them would silently bypass every active fold. Small blocks
+ *  (size < 3, e.g. a single reasoning+companion turn) and isolated duplicate
+ *  hits (< 50% of a block) keep the normal #1476/#8135 remint path. */
+function collectWholeBlockEchoBases(
+  messages: CoreMessage[],
+  state: CompressionState,
+): Set<string> {
+  const incomingBases = new Set<string>();
+  for (const m of messages) incomingBases.add(baseIdOf(m.id));
+  const echoed = new Set<string>();
+  for (const block of state.blocks) {
+    if (!block.active) continue;
+    const effBases = new Set<string>();
+    for (const id of block.effectiveMessageIds) effBases.add(baseIdOf(id));
+    if (effBases.size < 3) continue;
+    let hits = 0;
+    for (const base of effBases) {
+      if (incomingBases.has(base)) hits++;
+    }
+    if (hits >= 3 && hits * 2 >= effBases.size) {
+      for (const base of effBases) {
+        if (incomingBases.has(base)) echoed.add(base);
+      }
+    }
+  }
+  return echoed;
+}
+
+/** Idempotent projection of pre-remint message arrays (e.g. host
+ *  `originalMessages` / `applyView` handed to `applyCompression` or
+ *  `statusReport`) onto the post-remint id space recorded in
+ *  `state.remintBindings` (#6057 / refs-unresolvable fix). If a root cluster
+ *  in `messages` already contains any terminal target id (i.e. caller passed
+ *  post-remint messages), that cluster is left untouched so repeated calls
+ *  remain a fixed point. */
+export function applyRemintBindings(
+  messages: CoreMessage[],
+  state: CompressionState,
+): CoreMessage[] {
+  const bindings = state.remintBindings;
+  if (!bindings) return messages;
+  const entries = Object.entries(bindings);
+  if (entries.length === 0) return messages;
+
+  const presentBases = new Set<string>();
+  for (const m of messages) presentBases.add(baseIdOf(m.id));
+
+  const keysByRoot = new Map<string, Set<string>>();
+  const targetsByRoot = new Map<string, Set<string>>();
+  for (const [rawBase, targetBase] of entries) {
+    const root = clusterRoot(rawBase);
+    if (root === null) continue;
+    let ks = keysByRoot.get(root);
+    if (!ks) {
+      ks = new Set<string>();
+      keysByRoot.set(root, ks);
+    }
+    ks.add(rawBase);
+    let ts = targetsByRoot.get(root);
+    if (!ts) {
+      ts = new Set<string>();
+      targetsByRoot.set(root, ts);
+    }
+    ts.add(targetBase);
+  }
+
+  const alreadyRemintedRoots = new Set<string>();
+  for (const [root, ts] of targetsByRoot) {
+    const ks = keysByRoot.get(root);
+    for (const t of ts) {
+      if (!ks?.has(t) && presentBases.has(t)) {
+        alreadyRemintedRoots.add(root);
+        break;
+      }
+    }
+  }
+
+  let changed = false;
+  const out = messages.map((m) => {
+    const rawBase = baseIdOf(m.id);
+    if (!Object.prototype.hasOwnProperty.call(bindings, rawBase)) return m;
+    const root = clusterRoot(rawBase);
+    if (root !== null && alreadyRemintedRoots.has(root)) return m;
+    const targetBase = bindings[rawBase]!;
+    if (targetBase === rawBase) return m;
+    const hash = m.id.indexOf("#");
+    const tail = hash > 0 ? m.id.slice(hash) : "";
+    changed = true;
+    return { ...m, id: `${targetBase}${tail}` };
+  });
+  return changed ? out : messages;
+}
+
 export function remintCoveredLiveIdsWithBindings(
   messages: CoreMessage[],
   state: CompressionState,
@@ -121,6 +218,7 @@ export function remintCoveredLiveIdsWithBindings(
   }
   const prior = new Set(state.lastPassIds ?? []);
   const priorBases = new Set((state.lastPassIds ?? []).map(baseIdOf));
+  const echoedCoveredBases = collectWholeBlockEchoBases(messages, state);
 
   const groups = new Map<string, number[]>();
   for (let i = 0; i < messages.length; i++) {
@@ -231,6 +329,7 @@ export function remintCoveredLiveIdsWithBindings(
       const displacedByBinding = usedTargets.has(rawBase);
       if (!displacedByBinding) {
         if (!hasPriorPass) continue;
+        if (echoedCoveredBases.has(rawBase)) continue;
         const exactCovered = coveredBases.has(rawBase);
         const exactCoveredInactive = inactiveBases.has(rawBase);
         // Only a genuinely new instance is renumbered: its exact id is claimed
