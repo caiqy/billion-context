@@ -945,4 +945,55 @@ describe("issue #8135: remint persistence across turns & prune signed-lead backs
       `historical prefix echo ${ids[0]} must remain pruned`,
     );
   });
+
+  it("P2-5: prune backstop retains covered signed lead functionCall even when signed ordinary text survives", () => {
+    const state = createInitialState();
+    state.blocks.push(activeBlock("b1", [HASH_A, "h_res_a00000000001"]));
+    const signedText: BiliMessage = {
+      id: "h_txt_signed000001",
+      role: "assistant",
+      contentType: "text",
+      text: "planning...",
+      wireIndex: 1,
+      googleThoughtSignature: "SIG-TXT",
+      rawGoogleParts: [{ text: "planning...", thoughtSignature: "SIG-TXT" }],
+    };
+    const leadCall = signedCall(HASH_A, "call_a", 1, "SIG-CALL-A");
+    const sibCall: BiliMessage = {
+      id: HASH_B,
+      role: "assistant",
+      contentType: "tool-call",
+      toolName: "manage_task",
+      toolCallId: "call_b",
+      text: "{}",
+      wireIndex: 1,
+      rawGoogleParts: [{ functionCall: { name: "manage_task", args: {}, id: "call_b" } }],
+    };
+    const resA: BiliMessage = {
+      id: "h_res_a00000000001",
+      role: "tool",
+      contentType: "tool-result",
+      toolName: "read_file",
+      toolCallId: "call_a",
+      text: "file a",
+      wireIndex: 2,
+    };
+    const resB: BiliMessage = {
+      id: "h_res_b00000000002",
+      role: "tool",
+      contentType: "tool-result",
+      toolName: "manage_task",
+      toolCallId: "call_b",
+      text: "ok",
+      wireIndex: 2,
+    };
+    const pruned = prune([user(USER0, "go"), signedText, leadCall, sibCall, resA, resB], state);
+    const outIds = pruned.map((m) => m.id);
+    assert.ok(outIds.includes(HASH_A), "covered signed lead functionCall must be retained for WC-028");
+    assert.ok(outIds.includes("h_res_a00000000001"), "paired tool-result of retained signed lead must survive");
+    const wire = coreToGoogle(pruned as BiliMessage[], { model: "gemini-4-neon-xhigh" });
+    const modelParts = wire.find((c) => c.role === "model")!.parts;
+    const firstCall = modelParts.find((p) => p.functionCall !== undefined);
+    assert.equal(firstCall?.thoughtSignature, "SIG-CALL-A", "real signature preserved on leading functionCall");
+  });
 });

@@ -52,6 +52,11 @@ export interface CoreMessage {
    *  The render path only ever READS this stored value — it never calls
    *  Date.now() itself (prefix-cache invariant). */
   ts?: number;
+  /** KDD #10 / P1-7: message text is cryptographically signature-verified
+   *  verbatim on replay (e.g. Gemini ordinary text parts carrying
+   *  `thoughtSignature`). Refs may still be assigned, but render-refs and
+   *  emergency truncation MUST leave `text` byte-identical. */
+  signedTextVerbatim?: boolean;
 }
 
 export type CompressionTier = 1 | 2 | 3;

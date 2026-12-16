@@ -431,23 +431,49 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // Antigravity inside the CloudCode envelope it arrived in. String-level for
     // the direct fetch sites; object-level via wireTransform below for loop re-sends.
     const v1Active = v1Meta !== undefined && prepared !== null;
-    // #6963: a continuationToken is bound to the EXACT inner bytes upstream
-    // last saw, so every v1 egress records its inner on the session (latest-
-    // wins, in-memory only) for the continuation leg to replay. countTokens
-    // egress never mints continuation tokens and must not clobber the cache.
+    // #6963 / P1-8: a continuationToken is bound to the EXACT inner bytes
+    // upstream accepted on leg 1. Stage the candidate entry per request
+    // fingerprint on wrap and commit it ONLY after upstream responds 2xx so
+    // failed/interleaved requests in the same session never clobber an active
+    // request's cached leg-1 egress inner.
     const v1CountTokensEgress = typeof req.url === "string" && req.url.split("?")[0]?.endsWith("/v1internal:countTokens");
-    const noteV1EgressInner = (innerJson: string): void => {
-        if (v1CountTokensEgress) return;
+    let pendingV1ReplayInner: string | undefined;
+    const commitV1ContinuationReplay = (): void => {
+        if (v1CountTokensEgress || pendingV1ReplayInner === undefined) return;
         const s = prepared;
-        if (s === null) return;
+        if (s === null || s.isV1ContinuationReplay === true || !s.v1InboundFingerprint) return;
+        const fp = s.v1InboundFingerprint;
         const t = s.session.transient ??= {};
-        t.v1ContinuationReplay = { body: innerJson, at: Date.now() };
+        const cache = t.v1ContinuationReplay ??= { byFp: {}, order: [] };
+        cache.byFp[fp] = {
+            body: pendingV1ReplayInner,
+            at: Date.now(),
+            requestFp: fp,
+            model: s.model ?? s.google?.model,
+            urlPath: typeof req.url === "string" ? req.url.split("?")[0] : undefined,
+            compressInjected: s.compressInjected,
+            processedMessages: s.processedMessages,
+            originalMessages: s.originalMessages,
+            resolvedOriginalMessages: s.resolvedOriginalMessages,
+            google: s.google,
+            systemNotes: s.systemNotes,
+            renderTags: s.renderTags,
+            prompts: s.prompts,
+            surface: s.surface,
+            pluginMode: s.pluginMode,
+            mcpDialectNote: s.mcpDialectNote,
+        };
+        cache.order = [...cache.order.filter((k) => k !== fp), fp];
+        while (cache.order.length > 4) {
+            const oldest = cache.order.shift();
+            if (oldest !== undefined) delete cache.byFp[oldest];
+        }
     };
     const v1Wrap = (b: string | Buffer): string | Buffer => {
         if (!v1Active || typeof b !== "string") return b;
         try {
             const inner = JSON.parse(b) as Record<string, unknown>;
-            noteV1EgressInner(b);
+            if (!v1CountTokensEgress) pendingV1ReplayInner = b;
             return JSON.stringify(wrapV1Internal(inner, v1Meta));
         } catch {
             return b;
@@ -810,10 +836,25 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             if (compatProtocol && compatRoles) applyCompatRolesJson(out, compatProtocol, compatRoles);
             if (steerCfg && steerCfg.enabled && steerProtocol) applyOutputSteeringJson(out, steerProtocol, steerCfg);
             if (compatDropPaths.length > 0) dropCompatFieldsJson(out, compatDropPaths);
-            // #3129: re-nest the rebuilt inner request into the CloudCode envelope.
+            // #3129 / P1-8: re-nest the rebuilt inner request into the CloudCode
+            // envelope. A compress-loop round-2+ re-request appends proxy tool
+            // calls/results, so strip any stale continuationToken from inner,
+            // generationConfig, and envelope meta before forwarding upstream.
             if (v1Active) {
-                noteV1EgressInner(JSON.stringify(out));
-                out = wrapV1Internal(out, v1Meta);
+                const cleanedInner: Record<string, unknown> = { ...out };
+                delete cleanedInner["continuationToken"];
+                delete cleanedInner["continuation_token"];
+                if (cleanedInner.generationConfig && typeof cleanedInner.generationConfig === "object" && !Array.isArray(cleanedInner.generationConfig)) {
+                    const gc = { ...(cleanedInner.generationConfig as Record<string, unknown>) };
+                    delete gc["continuationToken"];
+                    delete gc["continuation_token"];
+                    cleanedInner.generationConfig = gc;
+                }
+                const cleanedMeta: Record<string, unknown> = { ...v1Meta };
+                delete cleanedMeta["continuationToken"];
+                delete cleanedMeta["continuation_token"];
+                if (!v1CountTokensEgress) pendingV1ReplayInner = JSON.stringify(cleanedInner);
+                out = wrapV1Internal(cleanedInner, cleanedMeta);
             }
             if (ccMetaForResend !== undefined) out = rewrapCommandcodeBody(out, ccMetaForResend);
             if (zedMetaForResend !== undefined) out = rewrapZedEnvelope(out, zedMetaForResend);
@@ -2504,7 +2545,11 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // GenerateContentResponse, and wrap every frame written back to the client
     // (including bili's synthesized acp_status / Compressed markers) into the
     // {"response":...} envelope Antigravity's language_server requires.
+    // #3129 / P1-8: upstream accepted the leg-1 request (2xx); commit the staged
+    // continuation replay entry before streaming back to the client so any
+    // follow-up continuationToken leg finds the exact accepted bytes + tool ctx.
     if (v1Active && prepared !== null) {
+        commitV1ContinuationReplay();
         installV1ResponseFramer(res);
         if (responseBody) responseBody = v1UnwrapStream(responseBody);
     }

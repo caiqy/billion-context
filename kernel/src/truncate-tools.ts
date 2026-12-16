@@ -80,6 +80,7 @@ export function truncateLargeToolOutputs(
           (m.role === "user" || m.role === "assistant") &&
           !isRenderedSummaryMessage(m) &&
           !isRetrievedMessage(m) &&
+          m.signedTextVerbatim !== true &&
           !m.text?.startsWith(SUMMARY_HEADER),
       )
     : [];

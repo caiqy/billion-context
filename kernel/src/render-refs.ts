@@ -102,6 +102,10 @@ function renderMessage(
   // tag now would rewrite an old message mid-history on a quiet turn.
   if (deferred?.has(ref)) return message;
 
+  // KDD #10 / P1-7: signed ordinary text is verified byte-for-byte on replay —
+  // refs stay assigned in the map, but never mutate `text` with an <acp> tag.
+  if (message.signedTextVerbatim === true) return message;
+
   // "none": host reads the ref map directly — never pollute text.
   if (strategy === "none") return message;
 

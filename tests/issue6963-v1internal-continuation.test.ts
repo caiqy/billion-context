@@ -11,6 +11,7 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { findV1Continuation, spliceV1ContinuationInner } from "../src/v1internal.ts";
+import { createGoogleAdapter } from "../src/loop/index.ts";
 
 // #6963: Antigravity (CloudCode) continues a MAX_TOKENS-cut turn by resending
 // the SAME input plus a continuationToken. Upstream binds the token to the
@@ -422,4 +423,110 @@ test("#6963 E: the replayed leg streams its response back enveloped", async () =
     } finally {
         proxy.close(); upstream.close();
     }
+});
+
+test("#6963 F (P1-8): interleaved request B in same session does NOT clobber request A's continuation cache", async () => {
+    const calls: Call[] = [];
+    const upstream = makeUpstream(calls);
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    try {
+        const contentsA = [{ role: "user", parts: [{ text: "REQ-A task payload" }] }];
+        const contentsB = [{ role: "user", parts: [{ text: "REQ-B different payload" }] }];
+        assert.equal((await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: CONV_ID, tools: true, contents: contentsA }))).status, 200);
+        assert.equal((await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: CONV_ID, tools: true, contents: contentsB }))).status, 200);
+
+        const leg2A = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: CONV_ID, tools: true, contents: contentsA, maxOutputTokens: 8192, token: { location: "generationConfig", value: "tok-a" } }));
+        assert.equal(leg2A.status, 200);
+        const innerA1 = (JSON.parse(calls[0]!.raw) as { request: Record<string, unknown> }).request;
+        const innerA2 = (JSON.parse(calls[2]!.raw) as { request: Record<string, unknown> }).request;
+        assert.deepEqual(normalizeInner(innerA2), normalizeInner(innerA1), "continuation of A must replay A's egress inner, not B's");
+    } finally {
+        proxy.close(); upstream.close();
+    }
+});
+
+test("#6963 G (P1-8 & P2-6): leg 1 preserves continuationToken and leg 2 replay still intercepts proxy tools", async () => {
+    const calls: Call[] = [];
+    let callIdx = 0;
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            calls.push({ path: req.url ?? "", raw: Buffer.concat(chunks).toString("utf8") });
+            const idx = callIdx++;
+            res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+            if (idx === 0) {
+                // Leg 1: cut at MAX_TOKENS with continuationToken on terminal frame.
+                res.write(sse(envelope({ candidates: [{ content: { role: "model", parts: [{ text: "partial..." }] } }] })));
+                res.write(sse(envelope({ candidates: [{ finishReason: "MAX_TOKENS" }], continuationToken: "tok-roundtrip-1" })));
+            } else if (idx === 1) {
+                // Leg 2 continuation: model emits proxy tool call `acp_status`.
+                res.write(sse(envelope({
+                    candidates: [{
+                        content: { role: "model", parts: [{ functionCall: { id: "call_st_1", name: "acp_status", args: {} } }] },
+                        finishReason: "STOP",
+                    }],
+                })));
+            } else {
+                // Re-request after proxy executes acp_status.
+                res.write(sse(envelope(gcr("final answer after proxy tool"))));
+            }
+            res.end();
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    try {
+        const leg1 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: CONV_ID, tools: true }));
+        assert.equal(leg1.status, 200);
+        assert.match(leg1.text, /tok-roundtrip-1/, "P2-6: continuationToken on terminal frame must survive compress loop");
+
+        const leg2 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: CONV_ID, tools: true, maxOutputTokens: 8192, token: { location: "generationConfig", value: "tok-roundtrip-1" } }));
+        assert.equal(leg2.status, 200);
+        assert.equal(calls.length, 3, "leg 2 continuation must intercept acp_status and perform loop re-request");
+        assert.doesNotMatch(leg2.text, /"functionCall":\{"name":"acp_status"/, "proxy tool call must NOT leak to client on continuation leg");
+        assert.match(leg2.text, /final answer after proxy tool/);
+    } finally {
+        proxy.close(); upstream.close();
+    }
+});
+
+test("#6963 H (P2-6): spliceV1ContinuationInner normalizes budget aliases and adapter preserves 429 error frame", async () => {
+    const spliced = spliceV1ContinuationInner(
+        { contents: [], generationConfig: { maxOutputTokens: 4096 } },
+        { contents: [], generationConfig: { max_output_tokens: 16384 } },
+        { location: "generationConfig", key: "continuation_token", value: "tok-alias" },
+    );
+    const gc = spliced.generationConfig as Record<string, unknown>;
+    assert.equal(gc.max_output_tokens, 16384);
+    assert.equal(gc.maxOutputTokens, undefined, "must not leave both maxOutputTokens and max_output_tokens");
+
+    const adapter = createGoogleAdapter(
+        { contents: [{ role: "user", parts: [{ text: "hi" }] }], model: "gemini-4-neon-xhigh", stream: true },
+        undefined,
+        undefined,
+        "gemini-4-neon-xhigh",
+    );
+    const errFrame = `data: ${JSON.stringify({ error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "quota exceeded" } })}\n\n`;
+    const events = [];
+    for await (const ev of adapter.parseStream(new Response(errFrame, { status: 200 }).body!, 1)) events.push(ev);
+    const errEv = events.find((e) => e.kind === "error") as { kind: "error"; message: string; rawChunk?: Buffer } | undefined;
+    assert.ok(errEv?.rawChunk, "adapter error event must preserve raw upstream error chunk");
+    const parsedErr = JSON.parse(errEv!.rawChunk!.toString("utf8").replace(/^data:\s*/, "").trim()) as { error: { code: number; status: string } };
+    assert.equal(parsedErr.error.code, 429);
+    assert.equal(parsedErr.error.status, "RESOURCE_EXHAUSTED");
 });

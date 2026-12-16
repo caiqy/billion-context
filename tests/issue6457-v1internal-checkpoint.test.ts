@@ -294,3 +294,46 @@ test("#6457 D: truncateV1ContentsForBudget accounts for functionCall/functionRes
     assert.equal((res.contents[0]!.parts as Array<{ text?: string }>)[0]!.text, "initial task", "anchor preserved");
     assert.equal(res.contents[1]!.role, "model", "role alternation preserved at join (no orphaned functionResponse after user anchor)");
 });
+
+test("#6457 E (P2-3): nested functionResponse.response.data payload triggers checkpoint truncation through proxy", async () => {
+    const calls: Call[] = [];
+    const upstream = makeUpstream(calls);
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    try {
+        const contents = [
+            { role: "user", parts: [{ text: "initial task" }] },
+            { role: "model", parts: [{ functionCall: { name: "read", args: { path: "big.txt" } } }] },
+            { role: "user", parts: [{ functionResponse: { name: "read", response: { data: "x".repeat(100_000) } } }] },
+            { role: "model", parts: [{ text: "ack" }] },
+            { role: "user", parts: [{ text: "write a checkpoint NOW" }] },
+        ];
+        const { status, text } = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", v1Request(contents));
+        assert.equal(status, 200, `tool-data checkpoint must truncate and succeed, got HTTP ${status}: ${text.slice(0, 300)}`);
+        assert.equal(calls.length, 1);
+        const forwarded = (JSON.parse(calls[0]!.raw) as { request: { contents: Array<{ role: string; parts: unknown[] }> } }).request.contents;
+        assert.ok(forwarded.length < contents.length, "100KB functionResponse.response.data must NOT bypass checkpoint size-gate");
+        assert.match(JSON.stringify(forwarded.at(-1)), /write a checkpoint NOW/, "latest checkpoint instruction survives truncation");
+    } finally {
+        proxy.close(); upstream.close();
+    }
+});
+
+test("#6457 F (P2-4): tight budget preserves trailing checkpoint user instruction when middle model turn is dropped", () => {
+    const contents = [
+        { role: "user", parts: [{ text: "initial task" }] },
+        { role: "model", parts: [{ text: "x".repeat(4000) }] },
+        { role: "user", parts: [{ text: "write a checkpoint NOW" }] },
+    ];
+    const res = truncateV1ContentsForBudget(contents, 50);
+    assert.equal(res.truncated, true);
+    assert.equal(res.fits, true);
+    assert.equal(res.contents.length, 1);
+    assert.equal(res.contents[0]!.role, "user");
+    const serialized = JSON.stringify(res.contents[0]!.parts);
+    assert.match(serialized, /write a checkpoint NOW/, "latest checkpoint instruction must not be shifted away");
+});

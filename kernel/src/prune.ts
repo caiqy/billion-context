@@ -497,9 +497,13 @@ function collectProtectedSignedBatchIndices(
     number,
     {
       hasDroppedSignedPart: boolean;
+      hasDroppedSignedCall: boolean;
       hasSurvivingSignedPart: boolean;
+      hasSurvivingSignedCall: boolean;
+      hasSurvivingSignedThought: boolean;
       hasSurvivingUnsignedCall: boolean;
       droppedSignedIndices: number[];
+      droppedSignedCallIndices: number[];
       callIndices: number[];
     }
   >();
@@ -520,9 +524,13 @@ function collectProtectedSignedBatchIndices(
     if (!g) {
       g = {
         hasDroppedSignedPart: false,
+        hasDroppedSignedCall: false,
         hasSurvivingSignedPart: false,
+        hasSurvivingSignedCall: false,
+        hasSurvivingSignedThought: false,
         hasSurvivingUnsignedCall: false,
         droppedSignedIndices: [],
+        droppedSignedCallIndices: [],
         callIndices: [],
       };
       groups.set(wi, g);
@@ -531,8 +539,14 @@ function collectProtectedSignedBatchIndices(
       if (willDrop) {
         g.hasDroppedSignedPart = true;
         g.droppedSignedIndices.push(i);
+        if (m.contentType === "tool-call") {
+          g.hasDroppedSignedCall = true;
+          g.droppedSignedCallIndices.push(i);
+        }
       } else {
         g.hasSurvivingSignedPart = true;
+        if (m.contentType === "tool-call") g.hasSurvivingSignedCall = true;
+        if (m.contentType === "reasoning") g.hasSurvivingSignedThought = true;
       }
     }
     if (m.contentType === "tool-call") {
@@ -544,12 +558,24 @@ function collectProtectedSignedBatchIndices(
   const keepIndices = new Set<number>();
   const protectedCallIds = new Set<string>();
   for (const g of groups.values()) {
-    if (
+    const missingAnySignedAnchor =
       g.hasDroppedSignedPart &&
       g.hasSurvivingUnsignedCall &&
-      !g.hasSurvivingSignedPart
-    ) {
-      for (const idx of g.droppedSignedIndices) {
+      !g.hasSurvivingSignedPart;
+    // P2-5: even when a signed ordinary text part survives, dropping the signed
+    // leading functionCall while keeping an unsigned sibling call violates
+    // WC-028 (first functionCall must carry a signature unless preceded by a
+    // signed thought). Keep the dropped signed call + paired tool-results.
+    const missingCallSignedAnchor =
+      g.hasDroppedSignedCall &&
+      g.hasSurvivingUnsignedCall &&
+      !g.hasSurvivingSignedCall &&
+      !g.hasSurvivingSignedThought;
+    if (missingAnySignedAnchor || missingCallSignedAnchor) {
+      const signedToKeep = missingAnySignedAnchor
+        ? g.droppedSignedIndices
+        : g.droppedSignedCallIndices;
+      for (const idx of signedToKeep) {
         keepIndices.add(idx);
       }
       for (const idx of g.callIndices) {

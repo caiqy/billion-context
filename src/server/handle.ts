@@ -66,7 +66,7 @@ import { DecompressedTooLargeError, decodeRequestBody, IngestBodyTooLargeError }
 import { matchModelEndpoint } from "../model-endpoints.js";
 import { autoModeForgeEnabled, dshAuthoredCompactionEnabled, egressPlaneGateOn, imageRescaleEnabled, limitsDecodedBytes as knobLimitsDecodedBytes, limitsIngestBytes as knobLimitsIngestBytes, noInjectTool as knobNoInjectTool, pluginBypassOverride, rawDumpDir as knobRawDumpDir } from "../knobs.js";
 import { buildForgeResponse, classifierForgeVariant, estimateCjkTokens, isAutoModeClassifier, requestText, summarizeAction } from "../auto-mode-forge.js";
-import { extractConversationId, findV1Continuation, isV1BackgroundSideRequest, isV1InternalRequest, spliceV1ContinuationInner, truncateV1ContentsForBudget, unwrapV1Internal, wrapV1Internal } from "../v1internal.js";
+import { estimateV1SideRequestTokens, extractConversationId, findV1Continuation, isV1BackgroundSideRequest, isV1InternalRequest, spliceV1ContinuationInner, truncateV1ContentsForBudget, unwrapV1Internal, v1ContinuationRequestFingerprint, wrapV1Internal } from "../v1internal.js";
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_EGRESS_MESSAGE, NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
 import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
@@ -872,8 +872,13 @@ async function handleRequest(
             // guard it with the #554 sideRequestGuard.
             const window = resolveContextLimit(opts.routes, upstreamOrigin, v1Model) ?? config.modelContextLimit;
             const guard = sideRequestGuard(unwrapped.inner, "google", window);
+            const overhead = estimateRawBodyTokens({ ...unwrapped.inner, contents: [] });
+            // P2-3: unify pre-gate and truncation accounting — estimateRawBodyTokens
+            // skips nested `data`/`url` fields (e.g. functionResponse.response.data),
+            // so combine it with the part-aware v1 estimator.
+            const effectiveEstimate = Math.max(guard.estimate, estimateV1SideRequestTokens(unwrapped.inner, overhead));
             const requestTypeLabel = typeof unwrapped.meta.requestType === "string" ? unwrapped.meta.requestType : "micro";
-            if (!guard.blocked) {
+            if (!guard.blocked && effectiveEstimate <= guard.limit) {
                 log("info", `v1internal background utility call (requestType=${requestTypeLabel}) — verbatim passthrough, ACP state machine bypassed (#3129)`);
                 await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel);
                 return;
@@ -881,28 +886,28 @@ async function handleRequest(
             // Over window: shrink inner.contents to fit (first user instruction
             // anchor + most recent contiguous tail), re-wrap the envelope, and
             // re-guard the truncated body before forwarding.
-            const overhead = estimateRawBodyTokens({ ...unwrapped.inner, contents: [] });
             const budget = guard.limit - overhead;
             const truncated = truncateV1ContentsForBudget(unwrapped.inner.contents, budget);
             const truncatedInner = { ...unwrapped.inner, contents: truncated.contents };
             const reGuard = sideRequestGuard(truncatedInner, "google", window);
-            if (!reGuard.blocked) {
+            const reEffective = Math.max(reGuard.estimate, estimateV1SideRequestTokens(truncatedInner, overhead));
+            if (truncated.fits && !reGuard.blocked && reEffective <= reGuard.limit) {
                 const rewrapped = wrapV1Internal(truncatedInner, unwrapped.meta);
                 const newBuffer = Buffer.from(JSON.stringify(rewrapped), "utf8");
-                log("warn", `v1internal background utility call (requestType=${requestTypeLabel}) ~${guard.estimate} tokens over window ${guard.limit} — truncated to ${truncated.contents.length} contents to fit (#6457)`);
+                log("warn", `v1internal background utility call (requestType=${requestTypeLabel}) ~${effectiveEstimate} tokens over window ${guard.limit} — truncated to ${truncated.contents.length} contents to fit (#6457)`);
                 await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, newBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel);
                 return;
             }
             // Still over after shrinking (pathological single giant message):
             // block locally instead of forwarding a guaranteed 400 (#554 pattern).
-            log("warn", `v1internal background utility call (requestType=${requestTypeLabel}) ~${guard.estimate} tokens cannot be shrunk under window ${guard.limit} (model=${v1Model ?? "unknown"}) — NOT forwarded: guaranteed upstream 400 (#6457)`);
+            log("warn", `v1internal background utility call (requestType=${requestTypeLabel}) ~${effectiveEstimate} tokens cannot be shrunk under window ${guard.limit} (model=${v1Model ?? "unknown"}) — NOT forwarded: guaranteed upstream 400 (#6457)`);
             if (!res.headersSent && !res.writableEnded && !res.destroyed) {
                 res.writeHead(413, { "content-type": "application/json" });
                 res.end(JSON.stringify({
                     error: {
                         type: "server_error",
                         code: "v1internal_side_request_payload_too_large",
-                        message: `v1internal side-request payload (~${guard.estimate} tokens) reaches the effective context window ${guard.limit} (model=${v1Model ?? "unknown"}) and cannot be shrunk; NOT forwarded — the payload is too large (#6457). Shrink the conversation or raise the model's context window.`,
+                        message: `v1internal side-request payload (~${effectiveEstimate} tokens) reaches the effective context window ${guard.limit} (model=${v1Model ?? "unknown"}) and cannot be shrunk; NOT forwarded — the payload is too large (#6457). Shrink the conversation or raise the model's context window.`,
                         retryable: false,
                     },
                 }));
@@ -3527,11 +3532,20 @@ async function handleRequest(
                 // token itself. Cache miss (restart / first leg) falls through to
                 // the full pipeline — pre-fix behavior.
                 const v1ParsedInner = (typeof parsed === "object" && parsed !== null ? parsed : null) as Record<string, unknown> | null;
+                const v1InboundFp = v1Meta !== undefined && protocol === "google" && !countTokens && v1ParsedInner !== null
+                    ? v1ContinuationRequestFingerprint(v1ParsedInner)
+                    : undefined;
                 const v1Cont = v1Meta !== undefined && protocol === "google" && !countTokens && v1ParsedInner !== null
                     ? findV1Continuation(v1Meta, v1ParsedInner)
                     : undefined;
-                if (v1Cont !== undefined) {
-                    const v1Replay = session.transient?.v1ContinuationReplay;
+                if (v1Cont !== undefined && v1InboundFp !== undefined) {
+                    const v1Cache = session.transient?.v1ContinuationReplay;
+                    const curModel = v1Model ?? googleModel;
+                    const curPath = urlPath.split("?")[0];
+                    const candidate = v1Cache?.byFp?.[v1InboundFp];
+                    const modelMatches = !candidate?.model || !curModel || candidate.model === curModel;
+                    const pathMatches = !candidate?.urlPath || !curPath || candidate.urlPath === curPath;
+                    const v1Replay = candidate && modelMatches && pathMatches ? candidate : undefined;
                     let replayInner: Record<string, unknown> | undefined;
                     if (v1Replay !== undefined && v1ParsedInner !== null) {
                         try {
@@ -3542,21 +3556,35 @@ async function handleRequest(
                     }
                     if (replayInner !== undefined && v1Replay !== undefined) {
                         const outbound = JSON.stringify(replayInner);
-                        log("info", `[${session.id}] v1internal continuation leg: replaying cached egress inner (${v1Replay.body.length} bytes, age ${Date.now() - v1Replay.at}ms), pipeline skipped`);
+                        log("info", `[${session.id}] v1internal continuation leg: replaying cached egress inner (${v1Replay.body.length} bytes, age ${Date.now() - v1Replay.at}ms, fp=${v1InboundFp.slice(0, 8)}), pipeline skipped`);
+                        // P1-8: preserve proxy-tool execution context from leg 1
+                        // so if the continuation leg emits compress/acp_status
+                        // tool calls, the rewriter intercepts and executes them
+                        // instead of leaking proxy tools to Antigravity.
                         const replayPrepared: Prepared = {
                             body: outbound,
                             parsedBody: replayInner,
                             session,
-                            processedMessages: [],
-                            originalMessages: [],
+                            processedMessages: v1Replay.processedMessages,
+                            originalMessages: v1Replay.originalMessages,
+                            resolvedOriginalMessages: v1Replay.resolvedOriginalMessages,
                             protocol: "google",
                             stream: googlePathKind(urlPath) === "stream-generate",
-                            compressInjected: false,
-                            model: v1Model ?? googleModel,
+                            compressInjected: v1Replay.compressInjected,
+                            model: v1Model ?? googleModel ?? v1Replay.model,
+                            google: v1Replay.google,
+                            systemNotes: v1Replay.systemNotes,
+                            renderTags: v1Replay.renderTags,
+                            prompts: v1Replay.prompts,
+                            surface: v1Replay.surface,
+                            pluginMode: v1Replay.pluginMode,
+                            mcpDialectNote: v1Replay.mcpDialectNote,
+                            v1InboundFingerprint: v1InboundFp,
+                            isV1ContinuationReplay: true,
                         };
                         return { body: outbound, prepared: replayPrepared };
                     }
-                    log("warn", `[${session.id}] v1internal continuation leg without usable cached egress inner (restart?) — running full pipeline; upstream may reject the leg`);
+                    log("warn", `[${session.id}] v1internal continuation leg without matching cached egress inner (fp=${v1InboundFp.slice(0, 8)}, restart/mismatch?) — running full pipeline; upstream may reject the leg`);
                 }
                 const runPrepareInner = async (isReprepare?: boolean): Promise<Prepared> => {
                     // #8469: capture the declared msg ids on the first prepare and
@@ -3715,6 +3743,7 @@ async function handleRequest(
                     noteSessionLaneSwitch(session, p.protocol, p.originalMessages ?? p.processedMessages, log);
                     if (ccMeta !== undefined) p.commandcode = { meta: ccMeta };
                     if (wireFamily === "zed" && zedMeta !== undefined) p.zed = { meta: zedMeta };
+                    if (v1InboundFp !== undefined) p.v1InboundFingerprint = v1InboundFp;
                     return p;
                 };
                 // #332: codex's native remote-compaction request (trigger form)

@@ -16,6 +16,7 @@
 // int64 of the FNV-1a empty-string hash, "-3750763034362895579") — it must NOT
 // be used as conversation identity; extractConversationId does that instead.
 
+import { createHash } from "node:crypto";
 import { defaultCountTokens } from "acp-kernel";
 import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
 
@@ -153,9 +154,17 @@ function v1ContentTokens(entry: Record<string, unknown>): number {
                 rec.fileData === undefined
             ) {
                 tokens += defaultCountTokens(t);
+            } else if (rec.inlineData !== undefined || rec.fileData !== undefined) {
+                // Media blobs (base64 inlineData / fileData) are billed as image/media
+                // tokens, NOT base64 text chars; count only non-media text if present.
+                if (typeof t === "string") tokens += defaultCountTokens(t);
             } else {
+                // Count functionCall / functionResponse payloads (including nested
+                // `response.data` business text that estimateRawBodyTokens skips),
+                // excluding opaque cryptographic thoughtSignature fields.
+                const { thoughtSignature: _s1, thought_signature: _s2, ...countable } = rec;
                 try {
-                    tokens += defaultCountTokens(JSON.stringify(rec));
+                    tokens += defaultCountTokens(JSON.stringify(countable));
                 } catch {
                     if (typeof t === "string") tokens += defaultCountTokens(t);
                 }
@@ -163,6 +172,31 @@ function v1ContentTokens(entry: Record<string, unknown>): number {
         }
     }
     return tokens;
+}
+
+/** P2-3: part-aware token estimate for v1internal side-requests (`checkpoint`)
+ *  matching `truncateV1ContentsForBudget`'s exact per-content accounting so
+ *  tool outputs with nested `data`/`url` fields never bypass the pre-gate. */
+export function estimateV1SideRequestTokens(
+    inner: Record<string, unknown>,
+    overheadTokens: number,
+): number {
+    const contents = inner.contents;
+    if (!Array.isArray(contents)) return overheadTokens;
+    let total = overheadTokens;
+    for (const c of contents) {
+        if (c && typeof c === "object") {
+            total += v1ContentTokens(c as Record<string, unknown>);
+        }
+    }
+    return total;
+}
+
+function partsArrayOf(entry: Record<string, unknown>): unknown[] {
+    const p = entry.parts;
+    if (Array.isArray(p)) return p;
+    if (typeof p === "string") return [{ text: p }];
+    return [];
 }
 
 function hasFunctionResponsePart(entry: Record<string, unknown>): boolean {
@@ -209,10 +243,35 @@ export function truncateV1ContentsForBudget(
     // the anchor's role (Gemini rejects two consecutive same-role entries), and
     // must not begin with an orphaned functionResponse whose preceding model
     // functionCall was trimmed away.
+    const lastEntry = all[all.length - 1];
     if (anchor) {
         while (tail.length > 0 && (tail[0] as { role?: unknown }).role === anchor.role) tail.shift();
     } else {
         while (tail.length > 0 && hasFunctionResponsePart(tail[0]!)) tail.shift();
+    }
+    // P2-4: if trimming the role collision dropped the trailing checkpoint user
+    // instruction (e.g. `[user anchor, giant model, user "write checkpoint NOW"]`
+    // where the middle model did not fit), preserve the latest user instruction
+    // by merging its parts into the user anchor (when both fit) or keeping the
+    // latest user instruction alone when it fits the budget.
+    if (
+        anchor &&
+        tail.length === 0 &&
+        all.length - 1 > anchorIdx &&
+        lastEntry !== undefined &&
+        (lastEntry as { role?: unknown }).role === "user" &&
+        !hasFunctionResponsePart(lastEntry)
+    ) {
+        const merged: Record<string, unknown> = {
+            ...anchor,
+            parts: [...partsArrayOf(anchor), ...partsArrayOf(lastEntry)],
+        };
+        if (v1ContentTokens(merged) <= budget) {
+            return { contents: [merged], truncated: true, fits: true };
+        }
+        if (v1ContentTokens(lastEntry) <= budget) {
+            return { contents: [lastEntry], truncated: true, fits: true };
+        }
     }
     const result = anchor ? [anchor, ...tail] : tail;
     const resultTokens = result.reduce((s, c) => s + v1ContentTokens(c), 0);
@@ -250,6 +309,18 @@ export function findV1Continuation(meta: Record<string, unknown>, inner: Record<
     return undefined;
 }
 
+/** P1-8: stable fingerprint of the client's immutable continuation input
+ *  (`contents` + `systemInstruction`), ignoring continuation tokens and
+ *  maxOutputTokens so concurrent/interleaved requests in the same session
+ *  never cross-contaminate each other's cached leg-1 egress inner. */
+export function v1ContinuationRequestFingerprint(inner: Record<string, unknown>): string {
+    const h = createHash("sha256");
+    h.update(JSON.stringify(inner.contents ?? null));
+    h.update("\0");
+    h.update(JSON.stringify(inner.systemInstruction ?? null));
+    return h.digest("hex").slice(0, 24);
+}
+
 // Rebuild the continuation leg's inner from the cached minting-leg egress inner:
 // contents / systemInstruction / tools / sessionId / the rest of
 // generationConfig stay byte-identical to what upstream minted the token for;
@@ -279,9 +350,17 @@ export function spliceV1ContinuationInner(
         delete out[key];
         delete mergedGen[key];
     }
+    // P2-6: normalize budget spelling — when the incoming leg supplies either
+    // camelCase or snake_case, clear the other alias first so the spliced
+    // generationConfig never carries both `maxOutputTokens` and `max_output_tokens`.
     for (const key of ["maxOutputTokens", "max_output_tokens"] as const) {
         const v = incomingGen[key];
-        if (typeof v === "number" && Number.isFinite(v) && v > 0) mergedGen[key] = v;
+        if (typeof v === "number" && Number.isFinite(v) && v > 0) {
+            delete mergedGen["maxOutputTokens"];
+            delete mergedGen["max_output_tokens"];
+            mergedGen[key] = v;
+            break;
+        }
     }
     if (cont.location === "generationConfig") mergedGen[cont.key] = cont.value;
     if (hasCachedGen || Object.keys(mergedGen).length > 0) out.generationConfig = mergedGen;

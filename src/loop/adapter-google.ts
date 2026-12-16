@@ -782,7 +782,7 @@ export function createGoogleAdapter(
                     } else {
                         message = String(streamError);
                     }
-                    yield { kind: "error", message } as ParsedStreamEvent;
+                    yield { kind: "error", message, rawChunk: rawBuf } as ParsedStreamEvent;
                     return;
                 }
 
@@ -927,6 +927,20 @@ export function createGoogleAdapter(
                     maybeWarnDegenerate(finishReason);
                     maybeSummarizeStrips();
                     const truncated = finishReason === "MAX_TOKENS";
+                    // P2-6: carry upstream continuationToken (top-level or
+                    // candidate-level, camelCase or snake_case) through the
+                    // synthetic completion frame so clients receive it intact.
+                    const terminalExtra: Record<string, unknown> = {};
+                    for (const key of ["continuationToken", "continuation_token"] as const) {
+                        const topTok = parsed[key];
+                        const candTok = candidate?.[key];
+                        if (typeof topTok === "string" && topTok.length > 0) {
+                            terminalExtra[key] = topTok;
+                        } else if (typeof candTok === "string" && candTok.length > 0) {
+                            terminalExtra[key] = candTok;
+                        }
+                    }
+                    const extraField = Object.keys(terminalExtra).length > 0 ? { terminalExtra } : {};
                     if (sawRealToolCall) {
                         // A finish chunk that also carried the functionCall was
                         // already replayed by settleToolCalls; re-sending it
@@ -939,9 +953,9 @@ export function createGoogleAdapter(
                         // the prose on the wire.
                         const finishChunk = parts.length > 0 ? sseFrame(cloneChunk(parsed, { parts: [] })) : rawBuf;
                         yield { kind: "meta", chunk: finishChunk } as ParsedStreamEvent;
-                        yield { kind: "done", finishReason, suppressCompletion: true, ...(truncated ? { truncated: true } : {}) } as ParsedStreamEvent;
+                        yield { kind: "done", finishReason, suppressCompletion: true, ...(truncated ? { truncated: true } : {}), ...extraField } as ParsedStreamEvent;
                     } else {
-                        yield { kind: "done", finishReason, ...(truncated ? { truncated: true } : {}) } as ParsedStreamEvent;
+                        yield { kind: "done", finishReason, ...(truncated ? { truncated: true } : {}), ...extraField } as ParsedStreamEvent;
                     }
                 }
                 // #7416: the turn bled — stop reading the upstream here; the
@@ -1012,7 +1026,11 @@ export function createGoogleAdapter(
                       },
                   }
                 : {};
-            return buildChunk([], { candidate: { finishReason: googleFinishReason(opts?.finishReason) }, top: usage });
+            const top: Record<string, unknown> = {
+                ...(opts?.terminalExtra ?? {}),
+                ...usage,
+            };
+            return buildChunk([], { candidate: { finishReason: googleFinishReason(opts?.finishReason) }, top });
         },
 
         emitError(message) {

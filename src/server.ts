@@ -2141,6 +2141,12 @@ export type Prepared = {
      *  compress/CCR/decompress fallback, and compaction archive use this view
      *  so reminted ids resolve 1:1 against state.messageRefs and block coverage. */
     resolvedOriginalMessages?: CoreMessage[];
+    /** P1-8: fingerprint of the inbound client v1internal inner body before
+     *  pipeline rewrites, used to bind leg-1 continuation cache entries to the
+     *  exact originating request. */
+    v1InboundFingerprint?: string;
+    /** P1-8: true when this Prepared came from a v1internal continuation replay. */
+    isV1ContinuationReplay?: boolean;
     /** #4241: set when the snapshot-render lane REPLACED the view this turn
      *  (renderMsgs !== inbound msgs, reference-checked): the outbound's ground
      *  truth is the SERVER-rendered transcript (summary anchors + store rows),

@@ -203,12 +203,14 @@ export function googleToCore(body: GoogleRequestBody, opts: { egressPlaneOn?: bo
           "text",
           part.text,
         );
+        const hasSig = hasSignature(part);
         lastTextCore = {
           id: clusters.next(base),
           role: isModel ? "assistant" : "user",
           contentType: "text",
           text: part.text,
           rawGoogleParts: [part],
+          ...(hasSig ? { signedTextVerbatim: true } : {}),
           ...signatureField(
             "googleThoughtSignature",
             part.thoughtSignature,
@@ -388,9 +390,15 @@ export function signLeadingFunctionCall(
   const model = typeof opts?.model === "string" ? opts.model : "";
   if (CLAUDE_WIRE_MODEL.test(model)) return parts;
   if (opts?.signing !== true && !SIGNING_GEMINI_MODEL.test(model)) return parts;
-  if (parts.some(hasSignature)) return parts;
   const head = parts.findIndex((p) => p.functionCall !== undefined);
   if (head < 0) return parts;
+  // P2-5: a signed thought block or an already-signed leading functionCall
+  // satisfies the turn signature anchor; a signed ordinary text part alone
+  // does NOT satisfy WC-028's leading-call requirement, so an unsigned head
+  // functionCall after signed text still receives the bypass signature without
+  // mutating any already-signed part (KDD #10).
+  if (hasSignature(parts[head]!)) return parts;
+  if (parts.some((p) => p.thought === true && hasSignature(p))) return parts;
   const out = parts.slice();
   out[head] = { ...parts[head]!, thoughtSignature: GOOGLE_SIGNATURE_BYPASS };
   return out;

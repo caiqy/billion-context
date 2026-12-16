@@ -369,7 +369,7 @@ export type ParsedStreamEvent =
     // a synthetic completion, so anything not carried here vanishes from the
     // client's view.
     | { kind: "done"; finishReason?: string; suppressCompletion?: boolean; truncated?: boolean; thinking?: boolean; terminalExtra?: Record<string, unknown> }
-    | { kind: "error"; message: string }
+    | { kind: "error"; message: string; rawChunk?: Buffer }
 | { kind: "diag"; level: "info" | "warn"; message: string }
     // #1455: stateless marks an inert keep-alive frame (anthropic ping) whose
     // forwarding creates no client-side stream state — a re-fetched response
@@ -863,6 +863,7 @@ export async function* runCompressLoop(
             let usage: { inputTokens?: number; outputTokens?: number; cachedTokens?: number; creationTokens?: number; declaredInclusive?: boolean; cacheCreation?: Record<string, unknown>; contextTokens?: number } = {};
             let finishReason: string | undefined;
             let streamError: string | undefined;
+            let streamErrorRaw: Buffer | undefined;
             let sawDone = false;
             let suppressCompletion = false;
             let truncatedDone = false;
@@ -1026,7 +1027,8 @@ export async function* runCompressLoop(
                         // A 200 SSE response can still carry a provider error.
                         // Preserve it as an error path; never let the absence of
                         // choices fall through to a synthetic successful stop.
-                    streamError = ev.message;
+                        streamError = ev.message;
+                        streamErrorRaw = ev.rawChunk;
                 } else if (ev.kind === "diag") {
                     ctx.log(ev.message);
                     if (ev.level === "warn") loggerLog("warn", `[${ctx.session.id}] ${ev.message}`);
@@ -1700,6 +1702,13 @@ export async function* runCompressLoop(
                     const detail = streamError !== undefined ? `upstream stream error: ${streamError}` : "no completion event";
                     const msg = `upstream stream truncated (${detail}; round ${round}, ${partialText} text chars + ${partialReasoning} reasoning chars received)`;
                     ctx.log(`[acp-loop] round ${round}: ${msg}`);
+                    // P2-6: preserve the upstream's original structured error frame
+                    // (e.g. 429 RESOURCE_EXHAUSTED) instead of downgrading it to a
+                    // synthetic 500 INTERNAL frame.
+                    if (streamErrorRaw !== undefined) {
+                        yield streamErrorRaw;
+                        return;
+                    }
                     yield adapter.emitError(msg);
                     return;
                 }

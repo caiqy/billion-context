@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Config, CoreMessage } from "acp-kernel";
 import { createCore, createInitialState, defaultConfig } from "acp-kernel";
+import { coreToGoogle, googleToCore, type GoogleRequestBody } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
 import { createSession } from "../src/session.ts";
 import { runCompressLoop, createGoogleAdapter } from "../src/loop/index.ts";
@@ -346,4 +347,35 @@ test("#6842 k (gate): JSON rewriter — signed thought parts and signed real fun
             finishReason: "STOP",
         }],
     }, "thought verbatim, real call untouched, unsigned prose still stripped");
+});
+
+test("P1-7: signed ordinary text stays byte-exact across independent HTTP history replay (googleToCore -> processTurn -> coreToGoogle)", () => {
+    const core = createCore();
+    const cfg = defaultConfig(200_000);
+    const state = createInitialState();
+    const inbound: GoogleRequestBody = {
+        contents: [
+            { role: "user", parts: [{ text: "first turn" }] },
+            { role: "model", parts: [{ text: "verbatim", thoughtSignature: "SIG-T" }] },
+            { role: "user", parts: [{ text: "follow up" }] },
+        ],
+    };
+    const { msgs } = googleToCore(inbound);
+    const turn = core.processTurn({
+        messages: msgs,
+        state,
+        config: cfg,
+        tokenCount: 100,
+        renderTags: "all",
+    });
+    // Ref MUST still be assigned for folding/citation, while text stays verbatim.
+    const signedCore = msgs[1]!;
+    assert.ok(turn.state.messageRefs.byRaw[signedCore.id], "signed ordinary text still receives a ref");
+    const rebuilt = coreToGoogle(turn.messages as typeof msgs, { model: "gemini-4-neon-xhigh" });
+    const modelParts = rebuilt.find((c) => c.role === "model")!.parts;
+    assert.deepEqual(
+        modelParts,
+        [{ text: "verbatim", thoughtSignature: "SIG-T" }],
+        "signed ordinary text must NEVER be mutated with an <acp> tag on replay (KDD #10 / P1-7)",
+    );
 });

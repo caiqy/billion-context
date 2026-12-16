@@ -1,4 +1,4 @@
-import { createInitialState, defaultConfig, highestUsedIndex, indexToRef, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision } from "acp-kernel";
+import { createInitialState, defaultConfig, highestUsedIndex, indexToRef, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision, type PackSurface, type Prompts, type RenderStrategy } from "acp-kernel";
 import { createHash } from "node:crypto";
 import { log as loggerLog } from "./logger.js";
 import { getStore, effectiveFileStorageMode } from "./persist.js";
@@ -14,6 +14,34 @@ import type { InboundSlot, SeamSlot } from "./cache-ledger.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import type { FoldReconcileResult } from "./fold-reconcile.js";
 import type { UnpromptedGateState } from "./unprompted-gate.js";
+
+/** P1-8: cached leg-1 v1internal egress entry keyed by client input fingerprint
+ *  so a continuation leg replays byte-identical upstream bytes while keeping
+ *  proxy-tool execution context (`compressInjected` + messages) intact and
+ *  preventing cross-request cache clobbering within the same session. */
+interface V1ContinuationReplayEntry {
+    body: string;
+    at: number;
+    requestFp: string;
+    model?: string;
+    urlPath?: string;
+    compressInjected: boolean;
+    processedMessages: CoreMessage[];
+    originalMessages: CoreMessage[];
+    resolvedOriginalMessages?: CoreMessage[];
+    google?: { system?: string; model?: string };
+    systemNotes?: string[];
+    renderTags?: RenderStrategy;
+    prompts?: Prompts;
+    surface?: PackSurface;
+    pluginMode?: boolean;
+    mcpDialectNote?: boolean;
+}
+
+interface V1ContinuationReplayCache {
+    byFp: Record<string, V1ContinuationReplayEntry>;
+    order: string[];
+}
 
 export type BlockView = { text: string; count: number };
 
@@ -389,7 +417,7 @@ export type Session = {
          *  pipeline would mutate the body and upstream 400s the leg ("does
          *  not match the continuation token"). Latest-wins, in-memory only —
          *  a restart lapses to the pre-fix pipeline behavior (cache miss). */
-        v1ContinuationReplay?: { body: string; at: number };
+        v1ContinuationReplay?: V1ContinuationReplayCache;
     };
     id: string;
     /** Identity / descriptive metadata. Populated on first request. */
