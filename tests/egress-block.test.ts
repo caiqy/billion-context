@@ -445,17 +445,24 @@ test("P2-1 & P3-2: remintBindings explicit clearing, live-target validation, and
         assert.ok("remintBindings" in overlay, "overlay must explicitly set remintBindings key to clear stale column values");
         assert.equal(overlay["remintBindings"], undefined);
 
-        // Residual bounding (P3-2): >128 bindings are capped cleanly.
-        const bloated = createInitialState();
+        // P2-A: empty live view + empty blocks must prune orphaned bindings from sidecar.
+        const orphanOverlay = rebuildEgressKstateOverlay(
+            { blocks: new Map(), kstate: JSON.stringify({ remintBindings: { h_aaaaaaaaaaaaaaaa: "h_aaaaaaaaaaaaaaaa_1" } }) },
+            [],
+        );
+        assert.equal(orphanOverlay["remintBindings"], undefined, "orphaned bindings must be pruned when authoritative view and blocks are both empty");
+
+        // P0-B: lossless persistence of >128 live bindings (no destructive 128-entry hard cap).
+        const many = createInitialState();
         const bindings: Record<string, string> = {};
         for (let i = 0; i < 200; i++) {
             const base = `h_${String(i).padStart(16, "0")}`;
             const target = `${base}_1`;
             bindings[base] = target;
-            bloated.messageRefs.byRaw[target] = `m${String(i + 1).padStart(5, "0")}`;
+            many.messageRefs.byRaw[target] = `m${String(i + 1).padStart(5, "0")}`;
         }
-        bloated.remintBindings = bindings;
-        const bounded = JSON.parse(serializeKstateResidual(bloated)) as { remintBindings?: Record<string, string> };
-        assert.equal(Object.keys(bounded.remintBindings ?? {}).length, 128);
+        many.remintBindings = bindings;
+        const lossless = JSON.parse(serializeKstateResidual(many)) as { remintBindings?: Record<string, string> };
+        assert.equal(Object.keys(lossless.remintBindings ?? {}).length, 200, "all 200 live disambiguation bindings must survive losslessly");
     } finally { close(H); }
 });

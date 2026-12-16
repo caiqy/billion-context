@@ -1,7 +1,7 @@
 import { baseIdOf } from "./prune.js";
 import { refToIndex } from "./refs.js";
 import { coveredMessageIds } from "./state.js";
-import type { CompressionState, CoreMessage } from "./types.js";
+import type { CompressionBlock, CompressionState, CoreMessage } from "./types.js";
 
 // deriveMessageId mints "h_" + 16 lowercase hex, optionally with a within-pass
 // cluster suffix "_<n>" and/or a sub-id projection "#<tail>". These are the only
@@ -89,14 +89,13 @@ function bindingSlotOrder(base: string, root: string): number {
 }
 
 /** Determine which rawBase keys in `bindings` can safely advance to their
- *  targetBase without colliding with an already-seated target in `presentBases`.
- *  Evaluating each cluster from highest slot downward ensures:
- *  - `[A, A_1]` with `{ A: A_1, A_1: A_2 }`: A_1 moves to A_2, so A moves to A_1 -> `[A_1, A_2]`
- *  - `[A_1, A_2]` (already projected): A_2 stays put, so A_1 does NOT collide onto A_2 -> `[A_1, A_2]`
- *  - `[A, A_2]` (partial mix): A_2 stays put, A_1 is free so A moves to A_1 -> `[A_1, A_2]` */
+ *  targetBase without colliding with an already-seated or pinned target in
+ *  `presentBases` (P1-A: pinned WeakMap-resolved elements never move and
+ *  block upstream keys from shifting on top of them). */
 function computeMovableBindingKeys(
   bindings: Record<string, string>,
   presentBases: ReadonlySet<string>,
+  pinnedBases: ReadonlySet<string> = new Set(),
 ): Set<string> {
   const byRoot = new Map<string, Array<[string, string]>>();
   for (const [rawBase, targetBase] of Object.entries(bindings)) {
@@ -113,6 +112,8 @@ function computeMovableBindingKeys(
     );
     for (const [rawBase, targetBase] of list) {
       if (!presentBases.has(rawBase)) continue;
+      if (pinnedBases.has(rawBase)) continue;
+      if (pinnedBases.has(targetBase)) continue;
       if (!presentBases.has(targetBase) || movable.has(targetBase)) {
         movable.add(rawBase);
       }
@@ -129,8 +130,13 @@ interface LogicalPoint {
   base: string;
 }
 
-/** Find the longest strictly order-preserving, locally compact chain of
- *  incoming logical points matching a block's ordered unique base sequence. */
+/** Unified O(N log N) strictly order-preserving chain finder across ALL block
+ *  sizes (P1-D: eliminates the 512/513 DP-vs-LIS discontinuity).
+ *
+ *  Splits matched points only when >2 genuinely UNKNOWN messages sit between
+ *  adjacent matched points (known historical refs / prior / covered messages
+ *  never break continuity), then runs strict LIS on block position within each
+ *  compact segment. Ties prefer earlier `startIdx`. */
 function findBestOrderedChain(
   pts: LogicalPoint[],
   unknownPrefix: Int32Array,
@@ -139,53 +145,6 @@ function findBestOrderedChain(
   if (n === 0) return [];
   if (n === 1) return [pts[0]!];
 
-  if (n <= 512) {
-    const dpLen = new Int32Array(n);
-    const dpPrev = new Int32Array(n);
-    const dpStart = new Int32Array(n);
-    let bestEnd = 0;
-    for (let b = 0; b < n; b++) {
-      dpLen[b] = 1;
-      dpPrev[b] = -1;
-      dpStart[b] = pts[b]!.startIdx;
-      const pb = pts[b]!;
-      for (let a = 0; a < b; a++) {
-        const pa = pts[a]!;
-        if (pb.pos <= pa.pos) continue;
-        const gap = pb.startIdx - pa.endIdx - 1;
-        const maxGap = Math.max(4, (pb.pos - pa.pos) * 3);
-        if (gap > maxGap) continue;
-        const unknownBetween =
-          unknownPrefix[pb.startIdx]! - unknownPrefix[pa.endIdx + 1]!;
-        if (unknownBetween > 2) continue;
-        const candLen = dpLen[a]! + 1;
-        const curLen = dpLen[b]!;
-        if (
-          candLen > curLen ||
-          (candLen === curLen && dpStart[a]! < dpStart[b]!)
-        ) {
-          dpLen[b] = candLen;
-          dpPrev[b] = a;
-          dpStart[b] = dpStart[a]!;
-        }
-      }
-      if (
-        dpLen[b]! > dpLen[bestEnd]! ||
-        (dpLen[b]! === dpLen[bestEnd]! && dpStart[b]! < dpStart[bestEnd]!)
-      ) {
-        bestEnd = b;
-      }
-    }
-    const chain: LogicalPoint[] = [];
-    for (let cur = bestEnd; cur !== -1; cur = dpPrev[cur]!) {
-      chain.push(pts[cur]!);
-    }
-    chain.reverse();
-    return chain;
-  }
-
-  // O(N log N) fallback for very large blocks (> 512 matched points): split on
-  // large unknown gaps, then run strict LIS per compact segment.
   let bestChain: LogicalPoint[] = [];
   let segStart = 0;
   for (let i = 1; i <= n; i++) {
@@ -222,29 +181,37 @@ function findBestOrderedChain(
   return bestChain;
 }
 
-/** Order-preserving, timeline-anchored historical echo detector (P0-1 / P1-1 / P1-2).
+interface EchoAnalysis {
+  /** Indices proven to be historical echoes (skip fresh Pass B reminting). */
+  echoedIndices: Set<number>;
+  /** Subset of `echoedIndices` backed by strong non-tail, prefix-anchored
+   *  proof sufficient to self-heal a stale/polluted Pass A binding (P0-A / P1-C).
+   *  Never includes cold-restart live targets or trailing user turns. */
+  selfHealIndices: Set<number>;
+}
+
+/** Order-preserving, timeline-anchored historical echo detector (P0-A / P1-1 / P1-C / P1-D).
  *
- *  Returns the exact INCOMING INDICES that provably echo an active folded block's
- *  historical messages (not an unordered base-id set, so a same-turn trailing
- *  duplicate instance keeps its own identity and is still reminted).
- *
- *  Guarantees:
- *  - Respects KDD #11 order-first discipline: out-of-order / reversed duplicates
- *    in a live trailing turn never satisfy monotonic alignment.
- *  - Timeline windowing: any occurrence appearing AFTER a message whose known
- *    ref sequence exceeds `blockMaxRef` cannot be an echo of that earlier block.
- *  - Tail protection: never silently swallows a fresh trailing user prompt or
- *    unanchored trailing duplicate batch (preserving covered-reasoning-leak.test.ts).
- *  - Supports both truncated large blocks (>= 4 compact consecutive hits) and
- *    small 1–2 message blocks when backed by strong timeline/adjacent-block anchors. */
-function collectWholeBlockEchoIndices(
+ *  Separates two distinct decisions:
+ *  1. `echoedIndices`: indices proven to echo a folded block (prevents Pass B
+ *     from freshly reminting folded history after a short interleaved turn).
+ *  2. `selfHealIndices`: strictly stronger subset eligible to revoke an
+ *     already-established Pass A binding when recovering a polluted session
+ *     (including inactive polluted blocks under P1-C, while NEVER revoking
+ *     legitimate cold-restart bindings whose targets exist in the live ledger). */
+function collectHistoricalEchoIndices(
   messages: CoreMessage[],
   state: CompressionState,
   prior: ReadonlySet<string>,
-): Set<number> {
+  hasPriorPass: boolean,
+  coveredBases: ReadonlySet<string>,
+): EchoAnalysis {
   const n = messages.length;
   const echoed = new Set<number>();
-  if (n === 0 || state.blocks.length === 0) return echoed;
+  const selfHeal = new Set<number>();
+  if (n === 0 || state.blocks.length === 0) {
+    return { echoedIndices: echoed, selfHealIndices: selfHeal };
+  }
 
   const refSeqByRaw = new Map<string, number>();
   const refSeqByBase = new Map<string, number>();
@@ -266,23 +233,63 @@ function collectWholeBlockEchoIndices(
     incomingRefSeq[i] = refSeqByRaw.get(id) ?? refSeqByBase.get(b) ?? null;
   }
 
-  const allActiveCoveredBases = new Set<string>();
+  const prevBindings = state.remintBindings;
+  const allCandidateCoveredBases = new Set<string>();
+
   interface BlockDescriptor {
+    block: CompressionBlock;
+    isPollutedInactive: boolean;
     seq: string[];
     posByBase: Map<string, number>;
     minRef: number | null;
     maxRef: number | null;
   }
-  const activeDescriptors: BlockDescriptor[] = [];
+
+  const descriptors: BlockDescriptor[] = [];
   for (const block of state.blocks) {
-    if (!block.active) continue;
+    let isPollutedInactive = false;
+    if (!block.active) {
+      // P1-C: restricted self-heal for an inactive block ONLY when it was NOT
+      // explicitly expanded/retired, is NOT superseded by active coverage, AND
+      // carries strong evidence of prior remint pollution (majority of its
+      // bases have stale un-covered bindings in `prevBindings` and `hasPriorPass`
+      // is present so cold-restart legitimate bindings are never revoked).
+      if (
+        !hasPriorPass ||
+        !prevBindings ||
+        block.expanded === true ||
+        block.retired === true
+      ) {
+        continue;
+      }
+      const uniqueInactive = new Set<string>();
+      for (const id of block.effectiveMessageIds) uniqueInactive.add(baseIdOf(id));
+      if (uniqueInactive.size < 3) continue;
+      let pollutedHits = 0;
+      let alreadyActiveCovered = 0;
+      for (const b of uniqueInactive) {
+        if (coveredBases.has(b)) alreadyActiveCovered++;
+        const bound = prevBindings[b];
+        if (
+          typeof bound === "string" &&
+          bound !== b &&
+          !coveredBases.has(bound)
+        ) {
+          pollutedHits++;
+        }
+      }
+      if (alreadyActiveCovered * 2 >= uniqueInactive.size) continue;
+      if (pollutedHits < 3 || pollutedHits * 2 < uniqueInactive.size) continue;
+      isPollutedInactive = true;
+    }
+
     const seq: string[] = [];
     const posByBase = new Map<string, number>();
     let minRef: number | null = null;
     let maxRef: number | null = null;
     for (const id of block.effectiveMessageIds) {
       const b = baseIdOf(id);
-      allActiveCoveredBases.add(b);
+      allCandidateCoveredBases.add(b);
       if (!posByBase.has(b)) {
         posByBase.set(b, seq.length);
         seq.push(b);
@@ -294,23 +301,21 @@ function collectWholeBlockEchoIndices(
       }
     }
     if (seq.length > 0) {
-      activeDescriptors.push({ seq, posByBase, minRef, maxRef });
+      descriptors.push({
+        block,
+        isPollutedInactive,
+        seq,
+        posByBase,
+        minRef,
+        maxRef,
+      });
     }
   }
-  if (activeDescriptors.length === 0) return echoed;
+  if (descriptors.length === 0) {
+    return { echoedIndices: echoed, selfHealIndices: selfHeal };
+  }
 
-  const analyzeBlock = (
-    desc: BlockDescriptor,
-  ): {
-    chain: LogicalPoint[];
-    firstIdx: number;
-    lastIdx: number;
-    totalIndicesInChain: number;
-    hasEarlierOrPrefixPosition: boolean;
-    hasLaterRefAnchor: boolean;
-    unknownBeforeFirst: number;
-    unknownInsideChain: number;
-  } | null => {
+  const analyzeBlock = (desc: BlockDescriptor) => {
     const { posByBase, maxRef } = desc;
     // Timeline upper bound: nothing AFTER the first non-block message with a
     // strictly newer ref sequence can be a historical echo of this block.
@@ -327,20 +332,18 @@ function collectWholeBlockEchoIndices(
     }
     if (windowEnd < 0) return null;
 
-    // Prefix sum of "unknown" messages (neither covered by any active block,
-    // nor in prior, nor a known historical ref <= maxRef).
+    // Prefix sum of genuinely unknown messages (neither covered by any
+    // candidate block, nor in prior, nor a known historical ref <= maxRef).
     const unknownPrefix = new Int32Array(n + 1);
     for (let i = 0; i < n; i++) {
+      const ri = incomingRefSeq[i];
       const knownHistorical =
-        allActiveCoveredBases.has(incomingBases[i]!) ||
+        allCandidateCoveredBases.has(incomingBases[i]!) ||
         prior.has(messages[i]!.id) ||
-        (incomingRefSeq[i] !== null &&
-          (maxRef === null || incomingRefSeq[i]! <= maxRef));
+        (ri !== null && ri !== undefined && (maxRef === null || ri <= maxRef));
       unknownPrefix[i + 1] = unknownPrefix[i]! + (knownHistorical ? 0 : 1);
     }
 
-    // Build logical points inside [0, windowEnd], grouping contiguous sub-ids
-    // (e.g. A#0, A#1) that share the same rawBase.
     const pts: LogicalPoint[] = [];
     for (let i = 0; i <= windowEnd; i++) {
       const base = incomingBases[i]!;
@@ -363,23 +366,31 @@ function collectWholeBlockEchoIndices(
     let totalIndicesInChain = 0;
     for (const pt of chain) totalIndicesInChain += pt.indices.length;
 
-    let hasEarlierOrPrefixPosition = firstIdx <= 1 && unknownPrefix[firstIdx]! <= firstIdx;
+    // P0-A fix: index 0 MUST be a proven historical anchor when firstIdx === 1;
+    // a brand-new unknown opening message (`r0 === null`, not in prior, not in
+    // any block) can NEVER vouch for a trailing duplicate sequence after it.
+    let hasEarlierOrPrefixPosition = false;
     if (firstIdx === 0) {
       hasEarlierOrPrefixPosition = true;
     } else if (firstIdx === 1) {
-      // Index 0 is typically the opening user prompt (pinned first user) or an
-      // earlier historical turn; only reject if index 0 is clearly a newer turn.
       const r0 = incomingRefSeq[0];
+      const knownIndex0 =
+        prior.has(messages[0]!.id) ||
+        allCandidateCoveredBases.has(incomingBases[0]!) ||
+        (r0 !== null && r0 !== undefined && (maxRef === null || r0 <= maxRef));
+      // Also accept a non-tail historical prefix when there are known
+      // subsequent messages/blocks after this block (e.g. cold synthetic tests
+      // with an unref'd opening pin followed by a 50+ message folded prefix and
+      // a live tail — never when the chain reaches the end of the request).
       hasEarlierOrPrefixPosition =
-        r0 === null || r0 === undefined || maxRef === null || r0 <= maxRef;
+        knownIndex0 || (lastIdx < n - 1 && chain.length >= 3);
     } else {
-      hasEarlierOrPrefixPosition = false;
       for (let j = 0; j < firstIdx; j++) {
         const rj = incomingRefSeq[j];
         if (
           echoed.has(j) ||
           prior.has(messages[j]!.id) ||
-          allActiveCoveredBases.has(incomingBases[j]!) ||
+          allCandidateCoveredBases.has(incomingBases[j]!) ||
           (rj !== null && rj !== undefined && (maxRef === null || rj <= maxRef))
         ) {
           hasEarlierOrPrefixPosition = true;
@@ -399,6 +410,42 @@ function collectWholeBlockEchoIndices(
       }
     }
 
+    // P0-A cold-restart timeline proof: if an existing binding target for any
+    // message in this chain already has a live ref in `messageRefs.byRaw` AND
+    // some non-block message BEFORE `firstIdx` has a smaller live ref, then
+    // these bound targets were created strictly AFTER that preceding anchor —
+    // they are legitimate later duplicates, NOT historical echoes.
+    let precededByOlderLiveAnchorForBoundTargets = false;
+    if (prevBindings) {
+      let minBoundTargetRef: number | null = null;
+      for (const pt of chain) {
+        const bound = prevBindings[pt.base];
+        if (typeof bound === "string" && bound !== pt.base) {
+          const br = refSeqByBase.get(bound) ?? null;
+          if (br !== null && (minBoundTargetRef === null || br < minBoundTargetRef)) {
+            minBoundTargetRef = br;
+          }
+        }
+      }
+      if (minBoundTargetRef !== null) {
+        for (let j = 0; j < firstIdx; j++) {
+          if (posByBase.has(incomingBases[j]!)) continue;
+          if (echoed.has(j)) continue;
+          const rj = incomingRefSeq[j];
+          if (rj !== null && rj !== undefined && rj < minBoundTargetRef) {
+            // Skip index 0 only if it is the opening user pin (ref 1) before a
+            // real historical block starting at index 1; any later anchor
+            // (j >= 1) strictly between the opening pin and this chain proves
+            // the chain sits AFTER newer live history.
+            if (j >= 1) {
+              precededByOlderLiveAnchorForBoundTargets = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+
     return {
       chain,
       firstIdx,
@@ -408,13 +455,14 @@ function collectWholeBlockEchoIndices(
       hasLaterRefAnchor,
       unknownBeforeFirst: unknownPrefix[firstIdx]!,
       unknownInsideChain: unknownPrefix[lastIdx + 1]! - unknownPrefix[firstIdx]!,
+      precededByOlderLiveAnchorForBoundTargets,
     };
   };
 
   const confirmedSpans: Array<{ firstIdx: number; lastIdx: number }> = [];
 
   // Pass 1: medium & large blocks (unique base count >= 3).
-  for (const desc of activeDescriptors) {
+  for (const desc of descriptors) {
     const m = desc.seq.length;
     if (m < 3) continue;
     const fit = analyzeBlock(desc);
@@ -423,42 +471,43 @@ function collectWholeBlockEchoIndices(
     if (matched < 3) continue;
     if (!fit.hasEarlierOrPrefixPosition) continue;
 
-    // Never silently swallow a trailing turn that reaches the end of the request
-    // unless the whole request is a prefix rewind from the beginning of history.
+    // P0-A: NEVER silently swallow a trailing user prompt at the end of the
+    // request! A tail-reaching match is only accepted for non-user prefix
+    // rewinds with ZERO unknown messages before `firstIdx`.
     const reachesTail = fit.lastIdx === n - 1;
     if (reachesTail) {
-      const cleanPrefixRewind =
-        fit.firstIdx <= 1 &&
-        fit.unknownBeforeFirst <= 1 &&
-        matched * 2 >= m &&
-        messages[n - 1]!.role !== "user";
-      const fullPrefixRewind =
-        fit.firstIdx <= 1 &&
-        fit.unknownBeforeFirst <= 1 &&
-        matched === m;
-      if (!cleanPrefixRewind && !fullPrefixRewind) continue;
+      if (messages[n - 1]!.role === "user") continue;
+      if (fit.firstIdx > 1 || fit.unknownBeforeFirst > 0 || matched * 2 < m) {
+        continue;
+      }
     }
 
     const majorityMatch = matched * 2 >= m;
     const posSpan = fit.chain[matched - 1]!.pos - fit.chain[0]!.pos + 1;
     const truncatedLargeSlice =
-      m >= 6 &&
-      matched >= 4 &&
-      !reachesTail &&
-      posSpan <= matched * 2;
+      m >= 6 && matched >= 4 && !reachesTail && posSpan <= matched * 2;
 
     if (majorityMatch || truncatedLargeSlice) {
+      const eligibleForSelfHeal =
+        hasPriorPass &&
+        !reachesTail &&
+        !fit.precededByOlderLiveAnchorForBoundTargets &&
+        majorityMatch;
       for (const pt of fit.chain) {
-        for (const idx of pt.indices) echoed.add(idx);
+        for (const idx of pt.indices) {
+          echoed.add(idx);
+          if (eligibleForSelfHeal) selfHeal.add(idx);
+        }
       }
       confirmedSpans.push({ firstIdx: fit.firstIdx, lastIdx: fit.lastIdx });
     }
   }
 
-  // Pass 2: small blocks (1–2 unique bases). Require 100% compact contiguous
-  // match, never touching the trailing end of the request, AND strong timeline
-  // or adjacent-confirmed-block proof (prevents breaking covered-reasoning-leak).
-  for (const desc of activeDescriptors) {
+  // Pass 2: small blocks (1–2 unique bases, active only). Require 100% compact
+  // contiguous match, never touching the trailing end of the request, AND
+  // strong timeline or adjacent-confirmed-block proof.
+  for (const desc of descriptors) {
+    if (desc.isPollutedInactive) continue;
     const m = desc.seq.length;
     if (m >= 3) continue;
     const fit = analyzeBlock(desc);
@@ -474,29 +523,34 @@ function collectWholeBlockEchoIndices(
       confirmedSpans.some((span) => span.firstIdx > fit.lastIdx);
     if (!fit.hasLaterRefAnchor && !hasConfirmedLaterBlock) continue;
 
+    const eligibleForSelfHeal =
+      hasPriorPass &&
+      !fit.precededByOlderLiveAnchorForBoundTargets &&
+      (fit.hasLaterRefAnchor || hasConfirmedLaterBlock);
     for (const pt of fit.chain) {
-      for (const idx of pt.indices) echoed.add(idx);
+      for (const idx of pt.indices) {
+        echoed.add(idx);
+        if (eligibleForSelfHeal) selfHeal.add(idx);
+      }
     }
     confirmedSpans.push({ firstIdx: fit.firstIdx, lastIdx: fit.lastIdx });
   }
 
-  return echoed;
+  return { echoedIndices: echoed, selfHealIndices: selfHeal };
 }
 
-/** Idempotent projection of pre-remint message arrays (e.g. host
- *  `originalMessages` / `applyView` handed to `applyCompression`,
- *  `statusReport`, `preflight`, or `persist`) onto the post-remint id space
- *  recorded in `state.remintBindings` (#6057 / P1-3).
+/** Idempotent projection of pre-remint message arrays onto the post-remint id
+ *  space recorded in `state.remintBindings` (#6057 / P1-A).
  *
- *  Combines two guarantees:
+ *  Guarantees:
  *  1. WeakMap signature tracking: any array or message instance already
- *     produced by `applyRemintBindings` or `remintCoveredLiveIdsWithBindings`
- *     for the same binding snapshot is a strict fixed point, even on single-
- *     element partial slices (`[A]` -> `[A_1]` -> `[A_1]`).
- *  2. Slot-ordered collision safety: on freshly cloned arrays without WeakMap
- *     marks, keys only advance when their target slot is absent or itself
- *     advancing in this pass, so `[A_1, A_2]` stays `[A_1, A_2]` while
- *     `[A, A_2]` advances `A` to `A_1` -> `[A_1, A_2]`. */
+ *     produced for the same binding snapshot stays pinned and blocks upstream
+ *     keys from colliding onto its slot (preventing `[A_1, A_1]` duplicates).
+ *  2. Same-turn duplicate separation: when the exact same covered raw id
+ *     appears multiple times (historical prefix echo + trailing duplicate),
+ *     only the trailing duplicate is projected so prefix echo and live copy
+ *     keep distinct ids.
+ *  3. Slot-ordered collision safety on freshly cloned arrays. */
 export function applyRemintBindings(
   messages: CoreMessage[],
   state: CompressionState,
@@ -508,8 +562,40 @@ export function applyRemintBindings(
   if (RESOLVED_ARRAY_SIG.get(messages) === sig) return messages;
 
   const presentBases = new Set<string>();
-  for (const m of messages) presentBases.add(baseIdOf(m.id));
-  const movable = computeMovableBindingKeys(bindings, presentBases);
+  const pinnedBases = new Set<string>();
+  const exactIdLastIndex = new Map<string, number>();
+  const exactIdCounts = new Map<string, number>();
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!;
+    const b = baseIdOf(m.id);
+    presentBases.add(b);
+    if (RESOLVED_MESSAGE_SIG.get(m) === sig) {
+      pinnedBases.add(b);
+    }
+    exactIdLastIndex.set(m.id, i);
+    exactIdCounts.set(m.id, (exactIdCounts.get(m.id) ?? 0) + 1);
+  }
+
+  const coveredBases = new Set<string>();
+  for (const id of coveredMessageIds(state)) coveredBases.add(baseIdOf(id));
+
+  const movable = computeMovableBindingKeys(bindings, presentBases, pinnedBases);
+
+  // Track occupied full ids among non-moving messages to guarantee zero
+  // duplicate full ids introduced by projection (P1-A invariant).
+  const finalOccupiedFullIds = new Set<string>();
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!;
+    const rawBase = baseIdOf(m.id);
+    const isPinned = RESOLVED_MESSAGE_SIG.get(m) === sig;
+    const isPrefixDuplicate =
+      (exactIdCounts.get(m.id) ?? 0) > 1 &&
+      exactIdLastIndex.get(m.id) !== i &&
+      coveredBases.has(rawBase);
+    if (isPinned || isPrefixDuplicate || !movable.has(rawBase)) {
+      finalOccupiedFullIds.add(m.id);
+    }
+  }
 
   let changed = false;
   const touched = new Set<number>();
@@ -519,11 +605,26 @@ export function applyRemintBindings(
     if (!movable.has(rawBase)) return m;
     const targetBase = bindings[rawBase];
     if (!targetBase || targetBase === rawBase) return m;
+    // P1-A: when the exact same covered raw id appears both as a historical
+    // prefix echo and as a trailing duplicate, keep the prefix echo bare and
+    // project only the trailing duplicate.
+    if (
+      (exactIdCounts.get(m.id) ?? 0) > 1 &&
+      exactIdLastIndex.get(m.id) !== idx &&
+      coveredBases.has(rawBase)
+    ) {
+      return m;
+    }
     const hash = m.id.indexOf("#");
     const tail = hash > 0 ? m.id.slice(hash) : "";
+    const projectedId = `${targetBase}${tail}`;
+    if (finalOccupiedFullIds.has(projectedId)) {
+      return m;
+    }
+    finalOccupiedFullIds.add(projectedId);
     changed = true;
     touched.add(idx);
-    return { ...m, id: `${targetBase}${tail}` };
+    return { ...m, id: projectedId };
   });
   if (!changed) return messages;
   markResolvedProjection(out, bindings, touched);
@@ -550,25 +651,25 @@ export function remintCoveredLiveIdsWithBindings(
     return { messages, bindings: undefined };
   }
 
-  // Idempotency guard (P1-3): if the caller fed an already-resolved view from
-  // this exact binding snapshot back into processTurn (e.g. acp-status/plugin
-  // panel re-runs), return it verbatim without shifting [A_1, A_2] -> [A_2, A_3].
+  // Idempotency guard (P1-A): if the caller fed an already-resolved view from
+  // this exact binding snapshot back into processTurn, return it verbatim.
   if (hasAnyPrevBinding && RESOLVED_ARRAY_SIG.get(messages) === prevSig) {
     return { messages, bindings: prevBindings };
   }
 
-  // Pre-feature persisted state has no prior-pass snapshot: fall back to
-  // renumber-nothing (0.0.95 semantics) for this one pass UNLESS persisted
-  // remintBindings exist (e.g. cold restart / egress-on where lastPassIds was
-  // trimmed) — in that case replay established bindings in Pass A while still
-  // withholding fresh un-bound remints in Pass B.
   const hasPriorPass = state.lastPassIds !== undefined;
   if (!hasPriorPass && !hasAnyPrevBinding) {
     return { messages, bindings: undefined };
   }
   const prior = new Set(state.lastPassIds ?? []);
   const priorBases = new Set((state.lastPassIds ?? []).map(baseIdOf));
-  const echoedIndices = collectWholeBlockEchoIndices(messages, state, prior);
+  const { echoedIndices, selfHealIndices } = collectHistoricalEchoIndices(
+    messages,
+    state,
+    prior,
+    hasPriorPass,
+    coveredBases,
+  );
 
   const presentBases = new Set<string>();
   for (const m of messages) presentBases.add(baseIdOf(m.id));
@@ -617,34 +718,18 @@ export function remintCoveredLiveIdsWithBindings(
     const usedFullIds = new Set<string>();
     const boundTargetByRawBase = new Map<string, string>();
 
-    // Pass A (#8135 / P1-2 / P1-3 / P1-4): deterministically replay established
-    // remint bindings so Turn N+1 keeps the exact post-remint id minted on Turn N.
-    // - Self-healing (P1-2): if an index is proven by order+timeline alignment
-    //   to be a historical echo of an active block AND its stale binding target
-    //   is NOT covered by any active block, drop the polluted binding so the
-    //   original active block reclaims it automatically.
-    // - Multi-#tail consistency (P1-4): sibling sub-messages sharing the same
-    //   `rawBase` with distinct `#tail` suffixes reuse the same `targetBase`.
-    // - Already-resolved views (P1-3): if a cloned post-remint array `[A_1, A_2]`
-    //   is re-passed, `movablePrevKeys` prevents shifting `A_1` into `A_2`.
+    // Pass A (#8135 / P0-A / P1-A / P1-B / P1-C): deterministically replay
+    // established remint bindings.
     if (prevGroupBindings && prevGroupBindings.length > 0) {
       const prevKeys = new Set<string>(prevGroupBindings.map((entry) => entry[0]));
       const prevTargets = prevGroupBindings.map((entry) => entry[1]);
       const prevTargetSet = new Set<string>(prevTargets);
-      // Count distinct rawBase slots (sibling #tail sub-messages count as one).
       const distinctRawBases: string[] = [];
       for (const i of idxs) {
         const rb = baseIdOf(messages[i]!.id);
         if (!distinctRawBases.includes(rb)) distinctRawBases.push(rb);
       }
 
-      // P1-3 guard for cloned post-remint views fed back into processTurn
-      // (e.g. `[A_1, A_2]` when prevBindings is `{ A: A_1, A_1: A_2 }`):
-      // every incoming slot is already one of prevTargets AND no pure raw key
-      // (`key ∉ prevTargets`) is present, AND at least one terminal target
-      // (`target ∉ prevKeys`) is already seated. Contrast with Turn N+1 raw
-      // arrival `[A, A_1]` under `{ A: A_1 }`, which carries pure raw key `A`
-      // and MUST advance `A -> A_1` and displace the new second copy to `A_2`.
       const hasPureRawKey = distinctRawBases.some(
         (rb) => prevKeys.has(rb) && !prevTargetSet.has(rb),
       );
@@ -701,7 +786,6 @@ export function remintCoveredLiveIdsWithBindings(
           const hash = id.indexOf("#");
           const tail = hash > 0 ? id.slice(hash) : "";
 
-          // Re-use already-assigned target for sibling `#tail` sub-messages (P1-4).
           const siblingTarget = boundTargetByRawBase.get(rawBase);
           if (siblingTarget !== undefined) {
             const minted = `${siblingTarget}${tail}`;
@@ -729,10 +813,11 @@ export function remintCoveredLiveIdsWithBindings(
             continue;
           }
 
-          // P1-2 self-healing: an index proven to be a historical echo of an
-          // active block releases a stale/polluted binding whose target is NOT
-          // itself covered by any active block.
-          if (echoedIndices.has(i) && !coveredBases.has(targetBase)) {
+          // P0-A / P1-C self-healing: ONLY revoke a stale binding when
+          // `selfHealIndices` has strong non-tail historical proof (never on
+          // cold restart where `!hasPriorPass`, never when `targetBase` is
+          // covered by an active block).
+          if (selfHealIndices.has(i) && !coveredBases.has(targetBase)) {
             continue;
           }
 
@@ -752,9 +837,6 @@ export function remintCoveredLiveIdsWithBindings(
       }
     }
 
-    // #2695: an inactive block's covered id is only renumbered away when the
-    // same root shows prior-pass continuity — a whole-root rewind keeps its
-    // ids so the block can resurrect.
     const rootContinues = idxs.some(
       (i) =>
         prior.has(messages[i]!.id) ||
@@ -763,6 +845,22 @@ export function remintCoveredLiveIdsWithBindings(
     const liveIds = new Set<string>(usedTargets);
     for (const i of idxs) {
       liveIds.add(baseIdOf(next[i]!.id));
+    }
+
+    // P1-B: group remaining unbound indices by logical instance (`rawBase`
+    // with distinct `#tail` sub-messages) so sibling sub-messages make ONE
+    // unified keep-vs-mint decision instead of splitting `A#0` / `A_1#1` when
+    // only `A#0` was present in `prior`.
+    const priorHeldRawBases = new Set<string>();
+    const echoedRawBases = new Set<string>();
+    for (const i of idxs) {
+      if (boundIndices.has(i)) continue;
+      const id = messages[i]!.id;
+      const rb = baseIdOf(id);
+      if (id.includes("#")) {
+        if (prior.has(id)) priorHeldRawBases.add(rb);
+        if (echoedIndices.has(i)) echoedRawBases.add(rb);
+      }
     }
 
     const mintedTargetByRawBase = new Map<string, string>();
@@ -775,9 +873,6 @@ export function remintCoveredLiveIdsWithBindings(
       const hash = id.indexOf("#");
       const tail = hash > 0 ? id.slice(hash) : "";
 
-      // P1-4: sibling sub-messages of the same logical instance (`A#0`, `A#1`)
-      // inherit the SAME minted base (`A_1#0`, `A_1#1`) instead of minting
-      // `A_2#1` and clobbering `nextBindings[A]`.
       const existingMintedBase = mintedTargetByRawBase.get(rawBase);
       if (existingMintedBase !== undefined) {
         const siblingMinted = `${existingMintedBase}${tail}`;
@@ -794,6 +889,11 @@ export function remintCoveredLiveIdsWithBindings(
       if (!displacedByBinding) {
         if (!hasPriorPass) continue;
         if (echoedIndices.has(i)) continue;
+        if (tail.length > 0 && (priorHeldRawBases.has(rawBase) || echoedRawBases.has(rawBase))) {
+          // P1-B: sibling sub-message of the same logical instance (`A#0`, `A#1`)
+          // stays unified with its prior/echoed sibling instead of splitting.
+          continue;
+        }
         const exactCovered = coveredBases.has(rawBase);
         const exactCoveredInactive = inactiveBases.has(rawBase);
         if (prior.has(id)) continue;

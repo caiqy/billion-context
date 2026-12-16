@@ -86,12 +86,12 @@ export const KSTATE_RESIDUAL_FIELDS = [
     "renderDeferredRefs", "refLedgerAligned", "timestampsHighWaterRefSeq", "remintBindings",
 ] as const;
 
-/** Bound remintBindings inside the egress kstate residual (P3-2) so a long or
- *  anomalous session cannot bloat the <2KB sidecar: keep only bindings whose
- *  target is still live/referenced (refs, lastPassIds, or block coverage) and
- *  cap the persisted entry count. */
-const MAX_RESIDUAL_REMINT_BINDINGS = 128;
-
+/** Losslessly prune dead `remintBindings` entries inside the egress kstate
+ *  residual (P0-B): remove ONLY bindings whose target is demonstrably dead
+ *  (absent from `messageRefs`, `lastPassIds`, and all block coverage). NEVER
+ *  hard-truncate live disambiguation bindings by an arbitrary count cap — on
+ *  cold restart without `lastPassIds`, dropping a live binding deterministically
+ *  causes the old covering block to swallow the legitimate duplicate message. */
 function compactRemintBindingsForResidual(
     state: CompressionState,
 ): Record<string, string> | undefined {
@@ -101,7 +101,6 @@ function compactRemintBindingsForResidual(
     if (entries.length === 0) return undefined;
 
     const liveTargets = new Set<string>();
-    const coveredTargets = new Set<string>();
     if (state.messageRefs?.byRaw) {
         for (const id of Object.keys(state.messageRefs.byRaw)) {
             liveTargets.add(baseIdOf(id));
@@ -112,30 +111,17 @@ function compactRemintBindingsForResidual(
     }
     for (const block of state.blocks) {
         for (const id of block.effectiveMessageIds) {
-            const b = baseIdOf(id);
-            liveTargets.add(b);
-            if (block.active) coveredTargets.add(b);
+            liveTargets.add(baseIdOf(id));
         }
     }
 
-    const kept: Array<[string, string]> = [];
+    const out: Record<string, string> = {};
     for (const [k, v] of entries) {
         if (typeof v !== "string" || v.length === 0 || v === k) continue;
         if (liveTargets.size > 0 && !liveTargets.has(baseIdOf(v))) continue;
-        kept.push([k, v]);
+        out[k] = v;
     }
-    if (kept.length === 0) return undefined;
-    if (kept.length > MAX_RESIDUAL_REMINT_BINDINGS) {
-        kept.sort((a, b) => {
-            const ac = coveredTargets.has(baseIdOf(a[1])) ? 0 : 1;
-            const bc = coveredTargets.has(baseIdOf(b[1])) ? 0 : 1;
-            return ac - bc;
-        });
-        kept.length = MAX_RESIDUAL_REMINT_BINDINGS;
-    }
-    const out: Record<string, string> = {};
-    for (const [k, v] of kept) out[k] = v;
-    return out;
+    return Object.keys(out).length > 0 ? out : undefined;
 }
 
 export function serializeKstateResidual(state: CompressionState): string {
@@ -208,6 +194,19 @@ export function serializeKstateResidualFromKstateJson(kstateJson: string): strin
     const residual: Record<string, unknown> = {};
     for (const field of KSTATE_RESIDUAL_FIELDS) {
         if (field === "deadRefs") continue; // not in kstateJson (dedicated table)
+        if (field === "remintBindings") {
+            // P2-B: apply the same lossless sanitization as serializeKstateResidual
+            // so rollback/ingest and live saves never diverge on binding shape.
+            const raw = kstate[field];
+            if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+                const cleaned: Record<string, string> = {};
+                for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+                    if (typeof v === "string" && v.length > 0 && v !== k) cleaned[k] = v;
+                }
+                if (Object.keys(cleaned).length > 0) residual[field] = cleaned;
+            }
+            continue;
+        }
         const value = kstate[field];
         if (value !== undefined) residual[field] = value;
     }
@@ -585,10 +584,10 @@ export function rebuildEgressKstateOverlay(
     }
     if (Object.keys(byRaw).length > 0) out["messageRefs"] = { byRaw, byRef };
     if (Object.keys(tsStamps).length > 0) out["tsStamps"] = tsStamps;
-    // P2-1: explicit clear & live-target validation for remintBindings so cold
-    // reload neither inherits stale column values when the latest sidecar
-    // cleared remintBindings nor resurrects orphaned bindings whose target no
-    // longer exists in the rebuilt live view or block set.
+    // P2-1 / P2-A: explicit clear & authoritative live-target validation for
+    // remintBindings. In egress replay, `view` + `rebuiltBlocks` IS the
+    // authoritative live universe (an empty universe means zero live targets —
+    // never keep orphaned bindings when both view and blocks are empty).
     if (parsedSidecar !== null) {
         const rawBindings = parsedSidecar["remintBindings"];
         if (rawBindings && typeof rawBindings === "object" && !Array.isArray(rawBindings)) {
@@ -601,7 +600,7 @@ export function rebuildEgressKstateOverlay(
             const validated: Record<string, string> = {};
             for (const [k, v] of Object.entries(rawBindings as Record<string, unknown>)) {
                 if (typeof v !== "string" || v.length === 0 || v === k) continue;
-                if (validTargets.size > 0 && !validTargets.has(baseIdOf(v))) continue;
+                if (!validTargets.has(baseIdOf(v))) continue;
                 validated[k] = v;
             }
             out["remintBindings"] = Object.keys(validated).length > 0 ? validated : undefined;
