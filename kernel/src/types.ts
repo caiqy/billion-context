@@ -859,6 +859,13 @@ export interface ApplyCompressionResult {
 
 export interface ProcessTurnResult {
   messages: CoreMessage[];
+  /** #6057 / #8135: authoritative pre-prune, pre-tag-render message view after
+   *  reconcile-live-ids reminting. Same element order as the inbound messages
+   *  with post-remint ids — every host consumer that indexes into block
+   *  coverage (preflight summary extraction, CCR storing, decompress fallback,
+   *  compaction archive, external-summary, applyCompression) uses this view so
+   *  reminted ids match state.messageRefs and block.directMessageIds 1:1. */
+  resolvedOriginalMessages?: CoreMessage[];
   state: CompressionState;
   nudge?: NudgeDecision;
   /** Terminal floor detected (#300): compression and truncation are both

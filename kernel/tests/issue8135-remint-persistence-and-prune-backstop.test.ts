@@ -4,7 +4,8 @@ import { createCore } from "../src/compress.js";
 import { createInitialState } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
 import { prune } from "../src/prune.js";
-import { applyRemintBindings } from "../src/instance-reid.js";
+import { applyRemintBindings, remintCoveredLiveIdsWithBindings } from "../src/instance-reid.js";
+import { collectBlockContent } from "../src/decompress.js";
 import { buildStatusReport } from "../src/report.js";
 import { coreToGoogle } from "../src/wire/google.js";
 import type { BiliMessage } from "../src/wire/bili-message.js";
@@ -563,6 +564,385 @@ describe("issue #8135: remint persistence across turns & prune signed-lead backs
       twice.map((m) => m.id),
       [`${HASH_A}_1`, `${HASH_A}_2`],
       "applyRemintBindings must be strictly idempotent on already-reminted arrays",
+    );
+  });
+
+  it("P0-1: does NOT swallow out-of-order trailing duplicate turns matching 3/6 of an active block", () => {
+    const core = createCore();
+    const cfg = defaultConfig(100_000);
+    const ids = [1, 2, 3, 4, 5, 6].map((n) => `h_000000000000010${n}`);
+    const state = createInitialState();
+    state.blocks.push(activeBlock("b1", ids));
+    state.lastPassIds = ["h_0000000000000201", "h_0000000000000202"];
+
+    const incoming: CoreMessage[] = [
+      user("h_0000000000000201", "current"),
+      { id: "h_0000000000000202", role: "assistant", contentType: "text", text: "response" },
+      user(ids[2]!, "retry"),
+      { id: ids[1]!, role: "assistant", contentType: "text", text: "ok" },
+      user(ids[0]!, "run"),
+    ];
+
+    const turn = core.processTurn({
+      messages: incoming,
+      state,
+      config: cfg,
+      tokenCount: 500,
+    });
+    const survivingTexts = turn.messages.map((m) => m.text ?? "");
+    assert.ok(
+      survivingTexts.some((t) => t.includes("run")),
+      `latest user instruction 'run' must NOT be swallowed by b1: ${JSON.stringify(survivingTexts)}`,
+    );
+    assert.ok(survivingTexts.some((t) => t.includes("retry")), "duplicate 'retry' must survive");
+    assert.ok(survivingTexts.some((t) => t.includes("ok")), "duplicate 'ok' must survive");
+  });
+
+  it("P0-1: does NOT swallow same-order trailing repeated tool batch appearing after newer ref anchors", () => {
+    const core = createCore();
+    const cfg = defaultConfig(100_000);
+    const ids = [1, 2, 3, 4, 5, 6].map((n) => `h_000000000000030${n}`);
+    const state = createInitialState();
+    state.blocks.push(activeBlock("b1", ids));
+    // Historical ref timeline: b1 occupies m00002..m00007; later turns occupy m00020..m00021.
+    state.messageRefs.byRaw[USER0] = "m00001";
+    state.messageRefs.byRef["m00001"] = USER0;
+    for (let i = 0; i < ids.length; i++) {
+      const ref = `m${String(i + 2).padStart(5, "0")}`;
+      state.messageRefs.byRaw[ids[i]!] = ref;
+      state.messageRefs.byRef[ref] = ids[i]!;
+    }
+    const laterU = "h_0000000000000401";
+    const laterA = "h_0000000000000402";
+    state.messageRefs.byRaw[laterU] = "m00020";
+    state.messageRefs.byRef["m00020"] = laterU;
+    state.messageRefs.byRaw[laterA] = "m00021";
+    state.messageRefs.byRef["m00021"] = laterA;
+    state.lastPassIds = [USER0, laterU, laterA];
+
+    // New turn replays the same 4 tool messages in the SAME order at the tail (after m00021).
+    const incoming: CoreMessage[] = [
+      user(USER0, "open"),
+      user(laterU, "later task"),
+      { id: laterA, role: "assistant", contentType: "text", text: "later reply" },
+      user(ids[0]!, "read A"),
+      { id: ids[1]!, role: "assistant", contentType: "text", text: "res A" },
+      user(ids[2]!, "read B"),
+      { id: ids[3]!, role: "assistant", contentType: "text", text: "res B" },
+    ];
+
+    const turn = core.processTurn({
+      messages: incoming,
+      state,
+      config: cfg,
+      tokenCount: 800,
+    });
+    const outIds = turn.messages.map((m) => m.id);
+    for (const id of ids.slice(0, 4)) {
+      assert.ok(
+        outIds.includes(`${id}_1`),
+        `trailing repeated ${id} after newer anchor m00021 must remint and survive (got ${JSON.stringify(outIds)})`,
+      );
+    }
+  });
+
+  it("P1-1: preserves 1-2 message small blocks and truncated large blocks (49/100) when timeline-anchored", () => {
+    const core = createCore();
+    const cfg = defaultConfig(100_000);
+
+    // Small 2-message block anchored between m00001 and m00004.
+    const e1 = "h_0000000000000501";
+    const e2 = "h_0000000000000502";
+    const afterU = "h_0000000000000503";
+    const newU = "h_0000000000000504";
+    const smallState = createInitialState();
+    smallState.blocks.push(activeBlock("b1", [e1, e2]));
+    for (const [idx, id] of [USER0, e1, e2, afterU].entries()) {
+      const ref = `m${String(idx + 1).padStart(5, "0")}`;
+      smallState.messageRefs.byRaw[id] = ref;
+      smallState.messageRefs.byRef[ref] = id;
+    }
+    smallState.lastPassIds = [newU];
+
+    const smallTurn = core.processTurn({
+      messages: [
+        user(USER0, "open"),
+        user(e1, "e1"),
+        { id: e2, role: "assistant", contentType: "text", text: "e2" },
+        user(afterU, "after"),
+        user(newU, "latest"),
+      ],
+      state: smallState,
+      config: cfg,
+      tokenCount: 400,
+    });
+    assert.equal(smallTurn.state.remintBindings, undefined);
+    assert.equal(smallTurn.state.blocks[0]!.active, true);
+    assert.ok(!smallTurn.messages.some((m) => m.id.startsWith(e1) || m.id.startsWith(e2)));
+
+    // Truncated 100-message block replaying a contiguous 49-message slice before a live tail.
+    const bigIds = Array.from({ length: 100 }, (_, i) => `h_000000000001${String(i).padStart(4, "0")}`);
+    const bigState = createInitialState();
+    bigState.blocks.push(activeBlock("b1", bigIds));
+    bigState.lastPassIds = [newU];
+    const bigTurn = core.processTurn({
+      messages: [
+        user(USER0, "open"),
+        ...bigIds.slice(0, 49).map((id, i) =>
+          i % 2 === 0
+            ? user(id, `u-${i}`)
+            : { id, role: "assistant" as const, contentType: "text" as const, text: `a-${i}` },
+        ),
+        user(newU, "latest"),
+      ],
+      state: bigState,
+      config: cfg,
+      tokenCount: 1000,
+    });
+    assert.equal(bigTurn.state.remintBindings, undefined);
+    assert.equal(bigTurn.state.blocks[0]!.active, true);
+    assert.ok(bigTurn.messages.length <= 4, `expected pruned view <= 4 msgs, got ${bigTurn.messages.length}`);
+  });
+
+  it("P1-2: self-heals a polluted 410-message / 394-covered / 5-block session with stale remintBindings", () => {
+    const core = createCore();
+    const cfg = defaultConfig(200_000);
+    const state = createInitialState();
+    const historyIds = Array.from(
+      { length: 394 },
+      (_, i) => `h_000000000002${String(i).padStart(4, "0")}`,
+    );
+    const tailIds = Array.from(
+      { length: 15 },
+      (_, i) => `h_000000000003${String(i).padStart(4, "0")}`,
+    );
+    const chunkSizes = [80, 80, 80, 80, 74];
+    let offset = 0;
+    const pollutedBindings: Record<string, string> = {};
+    for (let b = 0; b < chunkSizes.length; b++) {
+      const slice = historyIds.slice(offset, offset + chunkSizes[b]!);
+      offset += chunkSizes[b]!;
+      state.blocks.push(activeBlock(`b${b + 1}`, slice));
+      for (const id of slice) pollutedBindings[id] = `${id}_1`;
+    }
+    state.remintBindings = pollutedBindings;
+    state.lastPassIds = [USER0, ...historyIds.map((id) => `${id}_1`), ...tailIds];
+
+    const fullInbound: CoreMessage[] = [
+      user(USER0, "open"),
+      ...historyIds.map((id, i) =>
+        i % 2 === 0
+          ? user(id, `h-u-${i}`)
+          : { id, role: "assistant" as const, contentType: "text" as const, text: `h-a-${i}` },
+      ),
+      ...tailIds.map((id, i) =>
+        i % 2 === 0
+          ? user(id, `t-u-${i}`)
+          : { id, role: "assistant" as const, contentType: "text" as const, text: `t-a-${i}` },
+      ),
+    ];
+
+    const turn = core.processTurn({
+      messages: fullInbound,
+      state,
+      config: cfg,
+      tokenCount: 50_000,
+    });
+    assert.equal(turn.state.blocks.filter((b) => b.active).length, 5);
+    assert.equal(turn.state.remintBindings, undefined, "all 394 polluted bindings must self-heal");
+    assert.ok(
+      turn.messages.length <= 25,
+      `outbound should shrink back to ~21 msgs (5 summaries + 16 live), got ${turn.messages.length}`,
+    );
+  });
+
+  it("P1-3: keeps partial arrays idempotent and does NOT shift cloned [A_1, A_2] into [A_2, A_3]", () => {
+    const state = createInitialState();
+    state.blocks.push(activeBlock("b1", [HASH_A]));
+    state.remintBindings = {
+      [HASH_A]: `${HASH_A}_1`,
+      [`${HASH_A}_1`]: `${HASH_A}_2`,
+    };
+    state.lastPassIds = [USER0, `${HASH_A}_1`, `${HASH_A}_2`];
+
+    // Partial slice [A] -> [A_1] -> [A_1]
+    const singleOnce = applyRemintBindings([user(HASH_A, "a")], state);
+    assert.deepEqual(singleOnce.map((m) => m.id), [`${HASH_A}_1`]);
+    const singleTwice = applyRemintBindings(singleOnce, state);
+    assert.deepEqual(singleTwice.map((m) => m.id), [`${HASH_A}_1`]);
+    const singleSpread = applyRemintBindings([...singleOnce], state);
+    assert.deepEqual(singleSpread.map((m) => m.id), [`${HASH_A}_1`]);
+
+    // Partial mixed [A, A_2] -> [A_1, A_2]
+    const mixed = applyRemintBindings(
+      [user(HASH_A, "a"), user(`${HASH_A}_2`, "c")],
+      state,
+    );
+    assert.deepEqual(mixed.map((m) => m.id), [`${HASH_A}_1`, `${HASH_A}_2`]);
+
+    // Cloned post-remint array [A_1, A_2] re-fed into remintCoveredLiveIdsWithBindings
+    const clonedPostRemint = [
+      user(USER0, "open"),
+      user(`${HASH_A}_1`, "first live"),
+      user(`${HASH_A}_2`, "second live"),
+    ];
+    const reprocessed = remintCoveredLiveIdsWithBindings(clonedPostRemint, state);
+    assert.deepEqual(
+      reprocessed.messages.map((m) => m.id),
+      [USER0, `${HASH_A}_1`, `${HASH_A}_2`],
+      "re-passing cloned [A_1, A_2] must never drift into [A_2, A_3]",
+    );
+  });
+
+  it("P1-4: assigns one shared minted base to sibling #tail sub-messages without clobbering bindings", () => {
+    const state = createInitialState();
+    state.blocks.push(activeBlock("b1", [HASH_A]));
+    state.lastPassIds = [USER0];
+
+    const inbound: CoreMessage[] = [
+      user(USER0, "open"),
+      { id: `${HASH_A}#0`, role: "assistant", contentType: "tool-call", text: "c0" },
+      { id: `${HASH_A}#1`, role: "assistant", contentType: "tool-call", text: "c1" },
+    ];
+    const res = remintCoveredLiveIdsWithBindings(inbound, state);
+    assert.deepEqual(
+      res.messages.map((m) => m.id),
+      [USER0, `${HASH_A}_1#0`, `${HASH_A}_1#1`],
+    );
+    assert.deepEqual(res.bindings, { [HASH_A]: `${HASH_A}_1` });
+
+    // Round-trip projection via applyRemintBindings must match 1:1.
+    const projected = applyRemintBindings(inbound, {
+      ...state,
+      remintBindings: res.bindings,
+    });
+    assert.deepEqual(
+      projected.map((m) => m.id),
+      res.messages.map((m) => m.id),
+    );
+  });
+
+  it("P0-2 & P1-5: processTurn exposes resolvedOriginalMessages and recommendNode uses current-turn bindings", () => {
+    const core = createCore();
+    const cfg = defaultConfig(100_000);
+    cfg.preserveRecentMessages = 1;
+    cfg.preserveRecentTokens = 0;
+    cfg.compress.minCompressRange = 10;
+
+    const state = createInitialState();
+    state.blocks.push(activeBlock("b1", [HASH_A]));
+    state.nextBlockId = 2;
+    state.lastPassIds = [USER0];
+
+    const u = user(USER0, "open");
+    const b = user(HASH_B, "before reminted message with enough length for fold range");
+    const a = { id: HASH_A, role: "assistant" as const, contentType: "text" as const, text: "reminted middle reply with plenty of text to fold" };
+    const c = user(HASH_C, "after reminted message with enough length for fold range");
+    const cReply = { id: "h_cccccccccccccc02", role: "assistant" as const, contentType: "text" as const, text: "closing reply for turn c" };
+    const d = user("h_dddddddddddddddd", "latest tail");
+    const rawInbound: CoreMessage[] = [u, b, a, c, cReply, d];
+
+    // P1-5: comparing processTurn WITHOUT applyView vs WITH raw applyView on the SAME turn
+    // where HASH_A is freshly reminted (state.remintBindings was undefined before this turn).
+    const withoutApplyView = core.processTurn({
+      messages: rawInbound,
+      state,
+      config: cfg,
+      tokenCount: 50_000,
+    });
+    const withRawApplyView = core.processTurn({
+      messages: rawInbound,
+      applyView: rawInbound,
+      state,
+      config: cfg,
+      tokenCount: 50_000,
+    });
+    assert.deepEqual(
+      withRawApplyView.nudge?.compressibleRanges.map((r) => `${r.startRef}-${r.endRef}`),
+      withoutApplyView.nudge?.compressibleRanges.map((r) => `${r.startRef}-${r.endRef}`),
+      "recommendNode with raw applyView must see this turn's freshly minted remintBindings (KDD #12)",
+    );
+
+    // P0-2: resolvedOriginalMessages contains HASH_A_1 so collectBlockContent retrieves all 3 items.
+    const resolved = withRawApplyView.resolvedOriginalMessages!;
+    assert.ok(Array.isArray(resolved));
+    assert.deepEqual(
+      resolved.map((m) => m.id),
+      [USER0, HASH_B, `${HASH_A}_1`, HASH_C, "h_cccccccccccccc02", "h_dddddddddddddddd"],
+    );
+    const refB = withRawApplyView.state.messageRefs.byRaw[HASH_B]!;
+    const refC = withRawApplyView.state.messageRefs.byRaw[HASH_C]!;
+    const applied = core.applyCompression({
+      state: withRawApplyView.state,
+      messages: resolved,
+      config: cfg,
+      ranges: [
+        {
+          startRef: refB,
+          endRef: refC,
+          summary:
+            "Detailed summary covering message B, reminted assistant reply A_1, and follow-up message C verbatim.",
+        },
+      ],
+    });
+    assert.equal(
+      applied.result.errors.length,
+      0,
+      `unexpected errors: ${JSON.stringify(applied.result.errors)}`,
+    );
+    assert.equal(applied.result.blocksCreated, 1, `warnings: ${JSON.stringify(applied.result.warnings)}`);
+    const newBlock = applied.state.blocks.find((blk) => blk.blockId !== "b1")!;
+    assert.deepEqual(newBlock.directMessageIds, [HASH_B, `${HASH_A}_1`, HASH_C]);
+    const collected = collectBlockContent(applied.state, newBlock, resolved, { full: true });
+    assert.equal(collected.count, 3, "collectBlockContent against resolvedOriginalMessages must include reminted A_1");
+  });
+
+  it("P0-1: separates a historical prefix echo from a same-turn trailing duplicate of the same content", () => {
+    const core = createCore();
+    const cfg = defaultConfig(100_000);
+    const ids = [1, 2, 3, 4].map((n) => `h_000000000000060${n}`);
+    const state = createInitialState();
+    state.blocks.push(activeBlock("b1", ids));
+    state.messageRefs.byRaw[USER0] = "m00001";
+    state.messageRefs.byRef["m00001"] = USER0;
+    for (let i = 0; i < ids.length; i++) {
+      const ref = `m${String(i + 2).padStart(5, "0")}`;
+      state.messageRefs.byRaw[ids[i]!] = ref;
+      state.messageRefs.byRef[ref] = ids[i]!;
+    }
+    const laterU = "h_0000000000000690";
+    state.messageRefs.byRaw[laterU] = "m00020";
+    state.messageRefs.byRef["m00020"] = laterU;
+    state.lastPassIds = [USER0, laterU];
+
+    // Inbound contains BOTH the full historical prefix echo of b1 (indices 1..4)
+    // AND a brand-new duplicate of ids[0] at the tail (index 6).
+    const incoming: CoreMessage[] = [
+      user(USER0, "open"),
+      user(ids[0]!, "hist-1"),
+      { id: ids[1]!, role: "assistant", contentType: "text", text: "hist-2" },
+      user(ids[2]!, "hist-3"),
+      { id: ids[3]!, role: "assistant", contentType: "text", text: "hist-4" },
+      user(laterU, "newer turn"),
+      user(ids[0]!, "hist-1"),
+    ];
+    const turn = core.processTurn({
+      messages: incoming,
+      state,
+      config: cfg,
+      tokenCount: 600,
+    });
+    // Prefix echo stays bare and is pruned; trailing duplicate is reminted and survives.
+    const resolvedIds = turn.resolvedOriginalMessages!.map((m) => m.id);
+    assert.equal(resolvedIds[1], ids[0], "historical prefix echo keeps bare id");
+    assert.equal(resolvedIds[6], `${ids[0]}_1`, "trailing duplicate gets fresh _1 id");
+    assert.ok(
+      turn.messages.some((m) => m.id === `${ids[0]}_1`),
+      `trailing duplicate ${ids[0]}_1 must survive on wire`,
+    );
+    assert.ok(
+      !turn.messages.some((m) => m.id === ids[0]),
+      `historical prefix echo ${ids[0]} must remain pruned`,
     );
   });
 });

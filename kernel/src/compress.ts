@@ -1175,6 +1175,10 @@ export function createCore(ports: Ports = {}): CompressionCore {
     // the unknown-ref refusal both report the session's highest allocated ref.
     return {
       messages: result.messages,
+      resolvedOriginalMessages:
+        result.effects.postRemintMessages ??
+        result.effects.originalMessages ??
+        input.messages,
       state,
       nudge: result.effects.nudge,
       terminalEscape: result.effects.terminalEscape,
@@ -1433,7 +1437,9 @@ const reconcileLiveIdsNode: PipelineNode = {
       messages: reminted.messages,
       effects: {
         ...io.effects,
+        postRemintMessages: reminted.messages,
         postRemintIds,
+        reconcileRan: true,
         ...(reminted.bindings !== undefined
           ? { remintBindings: reminted.bindings }
           : {}),
@@ -1720,11 +1726,17 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
       ctx.config,
       ctx.countTokens,
     );
-    // #3236: screening must judge on the exact array class applyCompression
-    // runs on — the host's applyView when provided, else the pre-prune
-    // original (#2663 integritySource), else the view itself.
+    // #3236 / #6057 (P1-5): screening must judge on the exact array class
+    // applyCompression runs on — projected using THIS turn's remintBindings
+    // (from reconcileLiveIdsNode), never the previous turn's stale bindings.
+    const recommendState = io.effects.reconcileRan
+      ? {
+          ...io.state,
+          remintBindings: io.effects.remintBindings,
+        }
+      : io.state;
     const applyView = io.effects.applyView
-      ? applyRemintBindings(io.effects.applyView, io.state)
+      ? applyRemintBindings(io.effects.applyView, recommendState)
       : undefined;
     const screenArray =
       applyView ?? io.effects.originalMessages ?? io.messages;

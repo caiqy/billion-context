@@ -1,4 +1,10 @@
 export * from "./types.js";
+export {
+  remintCoveredLiveIds,
+  remintCoveredLiveIdsWithBindings,
+  applyRemintBindings,
+} from "./instance-reid.js";
+export type { RemintResult } from "./instance-reid.js";
 export { createCore } from "./compress.js";
 export type {
   Ports,
