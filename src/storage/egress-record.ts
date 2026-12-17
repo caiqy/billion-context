@@ -806,7 +806,8 @@ export interface EgressOpLogStore {
      *  the production UnifiedStore implements both. */
     egressBlockView?(sessionId: string): Map<string, EgressBlockSnapshot>;
     egressBlockLastKstate?(sessionId: string): string | null;
-    egressBlockAppendOps?(sessionId: string, ops: EgressBlockOp[], kstateJson: string | null, nowMs: number): number[];
+    egressBlockMaxSeq?(sessionId: string): number;
+    egressBlockAppendOps?(sessionId: string, ops: EgressBlockOp[], kstateJson: string | null, nowMs: number, expectedBlockOpSeq?: number): number[];
     /** discussions/8312 (the table-as-input-domain flip): the FOLD write —
       *  the message batch and the block batch in ONE transaction (either
       *  both commit or neither does). Optional: a shim without it keeps the
@@ -1134,6 +1135,10 @@ export function recordEgressTurn(args: {
     prev: EgressViewRow[] | undefined;
     /** op_seq `prev` was read at (enables the moved-log guard). */
     baseSeq?: number;
+    /** R6 P2-1: block-table `op_seq` observed when the turn began (dual-clock
+     *  optimistic concurrency guard for block / residual `K` writes even when
+     *  the message watermark `baseSeq` is unchanged). */
+    baseBlockSeq?: number;
     conversation: readonly EgressSourceMsg[];
     systemText: string | undefined;
     nowMs: number;
@@ -1329,7 +1334,7 @@ export function recordEgressTurn(args: {
     // replay egressAppendTurnBody runs internally, so plan and write cannot
     // diverge).
     const stampedPreview = ops.length === 0 ? prev : egressReplay(prev, ops, sessionId);
-    const foldPlan = computeFoldBlockPlan(store, sessionId, ledger, stampedPreview, prev);
+    const foldPlan = computeFoldBlockPlan(store, sessionId, ledger, stampedPreview, prev, args.baseBlockSeq);
     if (ops.length === 0 && foldPlan === null) return prev;
     if (foldPlan === undefined) {
         // Block plane unreadable: the message batch still lands (a corrupt
@@ -1447,9 +1452,18 @@ function computeFoldBlockPlan(
     ledger: EgressBlockLedgerInput,
     view: EgressViewRow[],
     prevView: EgressViewRow[],
+    baseBlockSeq?: number,
 ): EgressFoldBlockWrite | null | undefined {
     if (typeof store.egressBlockView !== "function") return undefined;
     try {
+        // R6 P2-1: capture the block-clock watermark BEFORE reading block view
+        // and kstate residual (or honor the caller's turn-start `baseBlockSeq`)
+        // so concurrent block/`K` writers under an unchanged message watermark
+        // cannot silently clobber one another inside `egressAppendFold`.
+        const expectedBlockOpSeq =
+            baseBlockSeq !== undefined
+                ? baseBlockSeq
+                : (typeof store.egressBlockMaxSeq === "function" ? store.egressBlockMaxSeq(sessionId) : undefined);
         // 2026-12-04 (#8242, owner ruling: coords computed ONCE at birth) —
         // an existing block CARRIES its stored startSeq/endSeq forward; only
         // a fresh block (I) resolves against the flow views. Re-resolving
@@ -1469,15 +1483,16 @@ function computeFoldBlockPlan(
             if (typeof store.egressBlockLastKstate === "function") {
                 const lastKstate = store.egressBlockLastKstate(sessionId);
                 if (remintBindingsChangedInResidual(lastKstate, kstateJson)) {
-                    return {
-                        ops: [{ type: "K" }],
-                        kstateJson,
-                    };
+                    return expectedBlockOpSeq !== undefined
+                        ? { ops: [{ type: "K" }], kstateJson, expectedBlockOpSeq }
+                        : { ops: [{ type: "K" }], kstateJson };
                 }
             }
             return null;
         }
-        return { ops, kstateJson };
+        return expectedBlockOpSeq !== undefined
+            ? { ops, kstateJson, expectedBlockOpSeq }
+            : { ops, kstateJson };
     } catch (err) {
         loggerLog(
             "warn",

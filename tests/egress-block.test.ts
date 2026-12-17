@@ -871,16 +871,136 @@ test("R5 P1-D & P2-A: steady-state zero-block ingestSession emits K on every res
                 assert.deepEqual(cOverlay["remintBindings"], expected, `dual-clock fork at maxBlockOpSeq=${kSeq} must reproduce exact residual`);
             }
 
-            // P2-A: expectedBlockOpSeq rejects concurrent K race under unchanged message watermark.
+            // P2-A + R6 P2-1: expectedBlockOpSeq rejects concurrent K race under unchanged message watermark
+            // with EgressConcurrentWriteError (not EgressBlockCorruptError) so normal fold paths roll back cleanly.
             assert.throws(() => {
                 egressAppendFoldTurn(db, sid, [], 9_000, { baseSeq: 1 }, {
                     ops: [{ type: "K" }],
                     kstateJson: "{}",
                     expectedBlockOpSeq: 2, // stale: block log is already at 4!
                 });
-            }, EgressBlockCorruptError);
+            }, EgressConcurrentWriteError);
         } finally {
             db.close();
+            store.close();
+        }
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("R6-08 (P2-1): normal recordEgressTurn enforces dual-clock baseBlockSeq guard and store.egressPointForkSession honors maxBlockOpSeq", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-r6-08-"));
+    try {
+        const dbPath = path.join(dir, "index.db");
+        const store = UnifiedStore.open(dbPath);
+        try {
+            const sid = "sess-r6-08";
+            const rawA = "h_a608000000000001";
+            const rawB = "h_a608000000000002";
+            const targetA1 = `${rawA}_1`;
+
+            // Turn 1: record one message + initial remintBinding via normal recordEgressTurn.
+            const state1 = createInitialState();
+            state1.messageRefs.byRaw[targetA1] = "m00001";
+            state1.messageRefs.byRef["m00001"] = targetA1;
+            state1.remintBindings = { [rawA]: targetA1 };
+            state1.remintProvenance = { [rawA]: `v:${targetA1}` };
+            const conv1 = [{ id: targetA1, role: "user" as const, contentType: "text" as const, text: "hello r6-08" }];
+            const view1 = recordEgressTurn({
+                store,
+                sessionId: sid,
+                prev: undefined,
+                baseSeq: 0,
+                baseBlockSeq: 0,
+                conversation: conv1,
+                systemText: undefined,
+                nowMs: 1_000,
+                blockLedger: { state: state1, blockContents: new Map() },
+            });
+            const flowWm = store.egressStateMaxSeq(sid);
+            const blockSeq1 = store.egressBlockMaxSeq(sid);
+            assert.equal(flowWm, 1);
+            assert.equal(blockSeq1, 1);
+
+            // Turn 2: concurrent K writer clears remintBindings under the SAME flow_op_seq=1 (advancing block clock to 2).
+            const state2 = createInitialState();
+            state2.messageRefs.byRaw[targetA1] = "m00001";
+            state2.messageRefs.byRef["m00001"] = targetA1;
+            recordEgressTurn({
+                store,
+                sessionId: sid,
+                prev: view1,
+                baseSeq: flowWm,
+                baseBlockSeq: blockSeq1,
+                conversation: conv1,
+                systemText: undefined,
+                nowMs: 2_000,
+                blockLedger: { state: state2, blockContents: new Map() },
+            });
+            assert.equal(store.egressStateMaxSeq(sid), 1, "residual-only K write keeps flow watermark at 1");
+            assert.equal(store.egressBlockMaxSeq(sid), 2, "residual-only K write advances block clock to 2");
+
+            // Concurrent stale writer arrives with unchanged flow baseSeq=1 AND stale baseBlockSeq=1
+            // while also trying to append message rawB + restore remintBindings: MUST throw
+            // EgressConcurrentWriteError and atomically roll back BOTH message & block planes!
+            assert.throws(() => {
+                recordEgressTurn({
+                    store,
+                    sessionId: sid,
+                    prev: view1,
+                    baseSeq: flowWm,
+                    baseBlockSeq: blockSeq1, // stale: block log is already at 2!
+                    conversation: [
+                        ...conv1,
+                        { id: rawB, role: "assistant" as const, contentType: "text" as const, text: "must roll back" },
+                    ],
+                    systemText: undefined,
+                    nowMs: 3_000,
+                    blockLedger: { state: state1, blockContents: new Map() },
+                });
+            }, EgressConcurrentWriteError);
+
+            // Atomicity check: neither the message row (rawB) nor a 3rd block row landed!
+            assert.equal(store.egressStateMaxSeq(sid), 1, "message plane must roll back on block-clock concurrent write");
+            assert.equal(store.egressBlockMaxSeq(sid), 2, "block plane must remain at op_seq=2 without clobbering");
+            assert.equal(store.egressStateView(sid).length, 1, "only original message must exist after rollback");
+
+            // Write a 3rd K row restoring remintBindings (still flow_op_seq=1, block op_seq=3).
+            recordEgressTurn({
+                store,
+                sessionId: sid,
+                prev: view1,
+                baseSeq: flowWm,
+                baseBlockSeq: 2,
+                conversation: conv1,
+                systemText: undefined,
+                nowMs: 4_000,
+                blockLedger: { state: state1, blockContents: new Map() },
+            });
+            assert.equal(store.egressBlockMaxSeq(sid), 3);
+
+            // Normal store.egressPointForkSession with explicit { maxBlockOpSeq } reproduces exact K states 1, 2, 3!
+            for (const [kSeq, expected] of [
+                [1, { [rawA]: targetA1 }],
+                [2, undefined],
+                [3, { [rawA]: targetA1 }],
+            ] as const) {
+                const childId = `child-r6-08-${kSeq}`;
+                const ok = store.egressPointForkSession(sid, childId, flowWm, { maxBlockOpSeq: kSeq });
+                assert.equal(ok, true, `egressPointForkSession(maxBlockOpSeq=${kSeq}) must succeed`);
+                assert.equal(store.egressBlockMaxSeq(childId), kSeq);
+                const overlay = rebuildEgressKstateOverlay(
+                    store.egressBlockReplay(childId, kSeq),
+                    store.egressStateView(childId),
+                );
+                assert.deepEqual(
+                    overlay["remintBindings"],
+                    expected,
+                    `egressPointForkSession(maxBlockOpSeq=${kSeq}) must reproduce exact residual`,
+                );
+            }
+        } finally {
             store.close();
         }
     } finally {

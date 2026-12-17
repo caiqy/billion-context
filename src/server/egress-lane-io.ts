@@ -138,6 +138,10 @@ export interface EgressAuthorityOutcome {
     /** op_seq the base was read at. recordEgressTurn refuses to append when
      * the log has moved past it since (two requests on one session). */
     baseSeq: number;
+    /** R6 P2-1: block-table `op_seq` read alongside `baseSeq` so concurrent
+     * block / residual `K` writes under an unchanged flow watermark are also
+     * detected by `recordEgressTurn`. */
+    baseBlockSeq?: number;
     /** Empty flow (turn-1 cold start): client bytes are the content source
      * exactly once. */
     bootstrapping: boolean;
@@ -419,6 +423,7 @@ export function resolveEgressAuthority(args: {
         session.metadata["egressFlowUnreadable"] = true;
         throw new EgressAuthorityRejectError(`egress-authority: session ${sessionId} has no healthy op-log point (details in the server log)`);
     }
+    const baseBlockSeq = typeof st.egressBlockMaxSeq === "function" ? st.egressBlockMaxSeq(sessionId) : undefined;
     // Ruling 7439: from this turn the op log is the content source of
     // truth for the session, so the unified-storage verifier must not
     // compare client-resend bytes against the canonical rows (that
@@ -456,7 +461,7 @@ export function resolveEgressAuthority(args: {
     if (!armed) {
         // Record-only turn: the lane's own core is written as-is and served
         // as-is.
-        return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: null, recordCore: core };
+        return { base: base0.view, baseSeq: base0.seq, baseBlockSeq, bootstrapping: false, swappedCore: null, recordCore: core };
     }
     if (base0.view.length === 0) {
         // Turn-1 cold start (ruling 7439-5): the client bytes are the
@@ -464,7 +469,7 @@ export function resolveEgressAuthority(args: {
         // the flow; from turn 2 this branch never runs again for a
         // healthy session.
         log("info", `[${sessionId}] egress-authority: bootstrap — empty flow, client bytes recorded once (turn 1 of the op-log)`);
-        return { base: base0.view, baseSeq: base0.seq, bootstrapping: true, swappedCore: null, recordCore: core };
+        return { base: base0.view, baseSeq: base0.seq, baseBlockSeq, bootstrapping: true, swappedCore: null, recordCore: core };
     }
     // #8841: the swap base must NOT contain capture-time reply rows (direction
     // "res"). They are server-generated, never echoed by the client, and share
@@ -499,7 +504,7 @@ export function resolveEgressAuthority(args: {
         if (base.length > 0) {
             log("warn", `[${sessionId}] egress-authority: probe failed — flow NOT advanced this turn; legacy bytes served (re-attempts next turn)`);
         }
-        return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: null, recordCore: null };
+        return { base: base0.view, baseSeq: base0.seq, baseBlockSeq, bootstrapping: false, swappedCore: null, recordCore: null };
     }
     // #8351: match on STRUCTURAL identity, not the positional wire id. Key both
     // sides on toolCallId / element shape + contentType and serve the op-log
@@ -540,7 +545,7 @@ export function resolveEgressAuthority(args: {
         swapped.push(b);
     }
     log("info", `[${sessionId}] egress-authority: ${base.length} existing row(s) served from the op-log, ${Math.max(0, core.length - base.length)} fresh from the client${base0.degraded ? ` (recovered to op_seq=${base0.seq}, truncated ${base0.truncated} row(s))` : ""}`);
-    return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped };
+    return { base: base0.view, baseSeq: base0.seq, baseBlockSeq, bootstrapping: false, swappedCore: swapped, recordCore: swapped };
 }
 
 /** #8312 (the table-as-input-domain flip): the RECORD half of the seam in
@@ -562,6 +567,8 @@ export function recordEgressTurnSafely(
         prev: EgressViewRow[] | undefined;
         /** The op_seq `prev` was read at (moved-log guard). */
         baseSeq: number;
+        /** R6 P2-1: block-table `op_seq` read alongside `baseSeq`. */
+        baseBlockSeq?: number;
         /** The kernel's OUTPUT this turn (post-rescale, post-inject). */
         conversation: readonly BiliMessage[];
         systemText: string;
@@ -594,6 +601,7 @@ export function recordEgressTurnSafely(
             sessionId,
             prev: args.prev,
             baseSeq: args.baseSeq,
+            baseBlockSeq: args.baseBlockSeq,
             conversation: args.conversation,
             systemText: args.systemText,
             nowMs: Date.now(),

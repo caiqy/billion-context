@@ -773,6 +773,7 @@ export async function prepareAnthropic(
                 const recorded = recordEgressTurnSafely(st, sessionId, {
                     prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
                     baseSeq: egressAuth?.baseSeq ?? 0,
+                    baseBlockSeq: egressAuth?.baseBlockSeq,
                     conversation: laneCoreForRecord,
                     systemText: extractSystem(systemOut) ?? "",
                     log,

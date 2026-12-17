@@ -784,6 +784,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                 const recorded = recordEgressTurnSafely(st, sessionId, {
                     prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
                     baseSeq: egressAuth?.baseSeq ?? 0,
+                    baseBlockSeq: egressAuth?.baseBlockSeq,
                     // #8856: the citation tag is minted at record time
                     // (stampEgressOpCitations in the storage layer) — the
                     // conversation goes in as-is; the old serve-time stamper

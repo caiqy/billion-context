@@ -201,6 +201,7 @@ export async function prepareOpenai(
     let legacyCoreElements: unknown = undefined;
     let egressBaseRows: EgressViewRow[] | null = null;
     let egressBaseSeq = 0;
+    let egressBaseBlockSeq: number | undefined = undefined;
     let egressSwapApplied = false;
     let egressBootstrap = false;
     let egressArmed = false;
@@ -547,6 +548,7 @@ export async function prepareOpenai(
                 const auth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
                 egressBaseRows = auth.base;
                 egressBaseSeq = auth.baseSeq;
+                egressBaseBlockSeq = auth.baseBlockSeq;
                 egressBootstrap = auth.bootstrapping;
                 if (auth.swappedCore !== null) {
                     msgs = auth.swappedCore;
@@ -953,6 +955,7 @@ export async function prepareOpenai(
                         sessionId,
                         prev: egressBaseRows ?? undefined,
                         baseSeq: egressBaseSeq,
+                        baseBlockSeq: egressBaseBlockSeq,
                         conversation: egressMessages,
                         systemText: openaiOutboundSystem,
                         nowMs: Date.now(),
@@ -1250,6 +1253,7 @@ export async function prepareOpenai(
                     sessionId,
                     prev: egressBaseRows ?? undefined,
                     baseSeq: egressBaseSeq,
+                    baseBlockSeq: egressBaseBlockSeq,
                     // #8781: never record UNSTAMPED codec output. On the egress
                     // plane its ids are the transient `acp_flow` placeholder; if
                     // the kernel transform failed (processedMessages empty) and

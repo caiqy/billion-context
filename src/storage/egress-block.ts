@@ -69,7 +69,7 @@
  */
 
 import type { SqliteDatabase } from "./driver.js";
-import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, type EgressViewRow } from "./egress-state.js";
+import { egressMaterializeState, egressStateAt, EgressConcurrentWriteError, EGRESS_SYSTEM_MSGID, type EgressViewRow } from "./egress-state.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
 import { egressUsageForkCopy, egressUsageForkCopyPrefix } from "./egress-usage.js";
 import { baseIdOf, isSameRemintRoot, type CompressionState, type CompressionBlock } from "acp-kernel";
@@ -1121,9 +1121,10 @@ export function egressBlockAppend(
     ops: EgressBlockOp[],
     kstateJson: string | null,
     nowMs: number,
+    expectedBlockOpSeq?: number,
 ): number[] {
     if (ops.length === 0) return [];
-    const firstOpSeq = db.transaction(() => egressBlockAppendBody(db, sessionId, ops, kstateJson, nowMs));
+    const firstOpSeq = db.transaction(() => egressBlockAppendBody(db, sessionId, ops, kstateJson, nowMs, expectedBlockOpSeq));
     return Array.from({ length: ops.length }, (_, i) => firstOpSeq + i);
 }
 
@@ -1148,10 +1149,10 @@ export function egressBlockAppendBody(
     // append-only; a block is born exactly once and dies exactly once).
     const firstOpSeq = blockNextSeq(db, sessionId);
     if (expectedBlockOpSeq !== undefined && firstOpSeq - 1 !== expectedBlockOpSeq) {
-        throw new EgressBlockCorruptError(
-            sessionId,
-            `concurrent block-log advance: expected block op_seq=${expectedBlockOpSeq}, current=${firstOpSeq - 1}`,
-        );
+        // R6 P2-1: surface a concurrent block-log advance as EgressConcurrentWriteError
+        // (never EgressBlockCorruptError) so atomic fold callers roll back BOTH planes
+        // cleanly instead of degrading to a message-only fallback write.
+        throw new EgressConcurrentWriteError(sessionId, expectedBlockOpSeq, firstOpSeq - 1);
     }
     const current = egressBlockView(db, sessionId);
     let live = current.size;

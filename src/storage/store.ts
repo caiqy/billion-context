@@ -3435,8 +3435,8 @@ export class UnifiedStore {
      *  src/storage/egress-block.ts (dual table: materialized live block view +
      *  append-only flow, 7773). Corruption throws EgressBlockCorruptError —
      *  callers degrade per the degrade ladder. */
-    egressBlockAppendOps(sessionId: string, ops: EgressBlockOp[], kstateJson: string | null, nowMs: number): number[] {
-        return egressBlockAppend(this.db, sessionId, ops, kstateJson, nowMs);
+    egressBlockAppendOps(sessionId: string, ops: EgressBlockOp[], kstateJson: string | null, nowMs: number, expectedBlockOpSeq?: number): number[] {
+        return egressBlockAppend(this.db, sessionId, ops, kstateJson, nowMs, expectedBlockOpSeq);
     }
 
     egressBlockView(sessionId: string): Map<string, EgressBlockSnapshot> {
@@ -3463,13 +3463,14 @@ export class UnifiedStore {
         return Number(block.mx) || 0;
     }
 
-    /** #7577 D5: point fork — copy the parent's egress + block op logs up to
-     *  (and including) FLOW watermark wm to the child (one transaction; the
+    /** #7577 D5 + R6 P2-1: point fork — copy the parent's egress + block op logs up
+     *  to (and including) FLOW watermark wm to the child (one transaction; the
      *  child inherits the parent's number space). Block rows are selected by
-     *  their flow_op_seq pointer. wm = egressStateMaxSeq is the whole-copy
-     *  special case. */
-    egressPointForkSession(parentId: string, childId: string, wm: number): boolean {
-        return egressPointFork(this.db, parentId, childId, wm) > 0;
+     *  their flow_op_seq pointer, and optionally bounded by `opts.maxBlockOpSeq`
+     *  for exact dual-clock `(flow_op_seq, block_op_seq)` precision when multiple
+     *  residual `K` rows share the same flow watermark. */
+    egressPointForkSession(parentId: string, childId: string, wm: number, opts?: { maxBlockOpSeq?: number }): boolean {
+        return egressPointFork(this.db, parentId, childId, wm, opts) > 0;
     }
 
     /** #7577 (b): tsStamps for an egress-on session is NOT persisted (the
@@ -5618,7 +5619,9 @@ export class UnifiedStore {
             // (egress_state, egress_flow, egress_block_state, egress_block_flow):
             // block rows align on wm via their flow_op_seq pointer, so the
             // child inherits the parent's block set as of that flow point.
-            this.egressPointForkSession(parentId, childId, this.egressStateMaxSeq(parentId));
+            this.egressPointForkSession(parentId, childId, this.egressStateMaxSeq(parentId), {
+                maxBlockOpSeq: this.egressBlockMaxSeq(parentId),
+            });
             // #7658: record the egress fork point next to the (often NULL)
             // unified fork_point_seq — the FLOW watermark the four tables
             // were copied at. NULL when the parent has no egress rows.
