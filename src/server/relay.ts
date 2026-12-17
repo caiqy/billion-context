@@ -437,6 +437,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // failed/interleaved requests in the same session never clobber an active
     // request's cached leg-1 egress inner.
     const v1CountTokensEgress = typeof req.url === "string" && req.url.split("?")[0]?.endsWith("/v1internal:countTokens");
+    const v1StartEpoch = prepared?.session.transient?.v1ContinuationEpoch ?? 0;
     let pendingV1ReplayInner: string | undefined;
     let activeV1EgressInner: string | undefined;
     let activeV1CoreMessages: CoreMessage[] | undefined;
@@ -466,14 +467,23 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     };
     const ensureV1Cache = () => {
         if (prepared === null) return undefined;
+        const curEpoch = prepared.session.transient?.v1ContinuationEpoch ?? 0;
+        if (curEpoch !== v1StartEpoch) return undefined;
         const t = prepared.session.transient ??= {};
-        return t.v1ContinuationReplay ??= {
+        const observed = prepared.session.metadata.v1ObservedMintedTokens === true;
+        const cache = t.v1ContinuationReplay ??= {
             byToken: {},
             tokenOrder: [],
             byFp: {},
             order: [],
-            observedMintedTokens: false,
+            observedMintedTokens: observed,
         };
+        if (observed && !cache.observedMintedTokens) {
+            cache.observedMintedTokens = true;
+            cache.byFp = {};
+            cache.order = [];
+        }
+        return cache;
     };
     const commitV1ContinuationReplayFallback = (fromLoopRebuild = false, loopCoreMessages?: CoreMessage[]): void => {
         const candidateBody = fromLoopRebuild ? pendingV1LoopReplayInner : pendingV1ReplayInner;
@@ -517,9 +527,15 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             const oldest = cache.tokenOrder.shift();
             if (oldest !== undefined) delete cache.byToken[oldest];
         }
-        // P1-A: permanently latch session-wide token ownership mode and purge
-        // any pre-existing blind byFp fallback entries so an evicted token
-        // ALWAYS misses cleanly regardless of how many fingerprints follow.
+        // P1-A / P1-4: permanently latch session-wide token ownership mode in
+        // BOTH transient cache AND persisted `session.metadata` (surviving
+        // native compaction resets and proxy restarts) and purge any blind
+        // `byFp` fallback entries so an evicted/pre-compact token ALWAYS misses
+        // cleanly regardless of how many fingerprints or compactions follow.
+        if (prepared && prepared.session.metadata.v1ObservedMintedTokens !== true) {
+            prepared.session.metadata.v1ObservedMintedTokens = true;
+            markDirty(prepared.session);
+        }
         if (!cache.observedMintedTokens) {
             cache.observedMintedTokens = true;
             cache.byFp = {};

@@ -430,6 +430,10 @@ export type Session = {
          *  not match the continuation token"). Latest-wins, in-memory only —
          *  a restart lapses to the pre-fix pipeline behavior (cache miss). */
         v1ContinuationReplay?: V1ContinuationReplayCache;
+        /** P1-4: monotonically incremented on `resetSessionCompression` so any
+         *  in-flight pre-compaction request cannot backfill obsolete payload
+         *  cache entries into the post-compaction generation. */
+        v1ContinuationEpoch?: number;
     };
     id: string;
     /** Identity / descriptive metadata. Populated on first request. */
@@ -1971,9 +1975,17 @@ export function resetSessionCompression(session: Session): void {
     delete session.stats.contextEstimateCalibrated;
     // #1820: same lineage argument — the anchored rebuilt payload is gone too.
     delete session.metadata.postRebuildAnchor;
-    // P1-8 / P1-6: invalidate any pre-compaction v1internal continuation cache
-    // so a post-rebase leg can never replay an obsolete generation's egress body.
-    if (session.transient) delete session.transient.v1ContinuationReplay;
+    // P1-8 / P1-6 / P1-4: invalidate any pre-compaction v1internal continuation
+    // payload cache and bump the in-flight epoch so stale requests cannot
+    // backfill into the post-compaction generation. Deliberately preserve
+    // `session.metadata.v1ObservedMintedTokens` so token-ownership isolation
+    // never re-opens blind `byFp` fallback after compaction!
+    const nextEpoch = (session.transient?.v1ContinuationEpoch ?? 0) + 1;
+    session.transient = {
+        ...(session.transient ?? {}),
+        v1ContinuationEpoch: nextEpoch,
+    };
+    delete session.transient.v1ContinuationReplay;
     session.stats.contextTokens = 0;
     delete session.stats.contextTokensSource;
     session.metadata.nativeCompactionAt = Date.now();

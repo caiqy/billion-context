@@ -10,7 +10,8 @@ import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { findV1Continuation, spliceV1ContinuationInner, v1ContinuationRequestFingerprint } from "../src/v1internal.ts";
+import { extractContinuationTokenFromHeaders, findV1Continuation, spliceV1ContinuationInner, v1ContinuationRequestFingerprint } from "../src/v1internal.ts";
+import { getSession } from "../src/session.ts";
 import { createGoogleAdapter } from "../src/loop/index.ts";
 
 // #6963: Antigravity (CloudCode) continues a MAX_TOKENS-cut turn by resending
@@ -303,7 +304,7 @@ test("#6963 A: a continuation leg replays the minting leg's egress inner byte-id
         assert.equal(env2.requestId, `agent/${CONV_ID}/2`, "egress envelope carries the incoming leg's meta");
         assert.equal(env2.project, "aicode-consumers");
     } finally {
-        proxy.close(); upstream.close();
+        proxy?.close(); upstream.close();
     }
 });
 
@@ -328,7 +329,7 @@ test("#6963 B: a continuation leg without a prior egress falls back to the full 
         assert.ok(Array.isArray(inner.tools) && (inner.tools as unknown[]).length >= 1, "fallback leg enters the pipeline (compress tool injected)");
         assert.equal((inner.generationConfig as Record<string, unknown>).continuationToken, "tok-orphan", "token forwarded on the fallback path");
     } finally {
-        proxy.close(); upstream.close();
+        proxy?.close(); upstream.close();
     }
 });
 
@@ -358,7 +359,7 @@ test("#6963 C: countTokens egress does not clobber the continuation cache", asyn
         assert.deepEqual(inner2.contents, inner1.contents, "replay must be the minting leg's inner, not the countTokens inner");
         assert.match(JSON.stringify(inner2.contents), /A Turn 0/, "contents are the minting leg's, not the countTokens leg's");
     } finally {
-        proxy.close(); upstream.close();
+        proxy?.close(); upstream.close();
     }
 });
 
@@ -396,7 +397,7 @@ test("#6963 D: a token at the inner root or the envelope meta is honored on repl
         assert.equal((inner2b.generationConfig as Record<string, unknown>).continuationToken, undefined, "generationConfig stays token-free");
         assert.deepEqual(normalizeInner(inner2b), normalizeInner((JSON.parse(calls[0].raw) as Record<string, unknown>).request as Record<string, unknown>));
     } finally {
-        proxy.close(); upstream.close();
+        proxy?.close(); upstream.close();
     }
 });
 
@@ -421,7 +422,7 @@ test("#6963 E: the replayed leg streams its response back enveloped", async () =
         }
         assert.match(leg2.text, /hello from cloudcode/);
     } finally {
-        proxy.close(); upstream.close();
+        proxy?.close(); upstream.close();
     }
 });
 
@@ -449,7 +450,7 @@ test("#6963 F (P1-8): interleaved request B in same session does NOT clobber req
         const innerA2 = (JSON.parse(calls[2]!.raw) as { request: Record<string, unknown> }).request;
         assert.deepEqual(normalizeInner(innerA2), normalizeInner(innerA1), "continuation of A must replay A's egress inner, not B's");
     } finally {
-        proxy.close(); upstream.close();
+        proxy?.close(); upstream.close();
     }
 });
 
@@ -501,7 +502,7 @@ test("#6963 G (P1-8 & P2-6): leg 1 preserves continuationToken and leg 2 replay 
         assert.doesNotMatch(leg2.text, /"functionCall":\{"name":"acp_status"/, "proxy tool call must NOT leak to client on continuation leg");
         assert.match(leg2.text, /final answer after proxy tool/);
     } finally {
-        proxy.close(); upstream.close();
+        proxy?.close(); upstream.close();
     }
 });
 
@@ -627,7 +628,7 @@ test("#6963 J (P1-H): round-2 tool re-request commits fresh replay cache for sub
         );
         assert.equal(leg3Sent.generationConfig?.continuationToken, "tok-r2");
     } finally {
-        proxy.close(); upstream.close();
+        proxy?.close(); upstream.close();
     }
 });
 
@@ -675,7 +676,7 @@ test("#6963 K (P1-H): blind empty-EOF retry on a continuation leg preserves cont
             "P1-H: blind truncation retry on round 1 must NOT strip continuationToken",
         );
     } finally {
-        proxy.close(); upstream.close();
+        proxy?.close(); upstream.close();
     }
 });
 
@@ -729,7 +730,7 @@ test("#6963 L (P1-I): terminalExtra never leaks round-1 continuationToken across
         assert.equal(calls.length - callsBefore429, 1, "P1-I: structured 429 SSE error frame must NOT trigger blind truncation retry");
         assert.match(r429.text, /RESOURCE_EXHAUSTED/, "original 429 RESOURCE_EXHAUSTED frame must reach client verbatim");
     } finally {
-        proxy.close(); upstream.close();
+        proxy?.close(); upstream.close();
     }
 });
 
@@ -822,7 +823,7 @@ test("#6963 M (P1-5): multi-hop continuation tool chain (T1+SIGT1 -> tokA -> T2+
         assert.deepEqual(leg3Inner.contents, leg2R2Inner.contents, "leg 3 replay must match leg 2 round 2 contents verbatim");
         assert.equal(leg3Inner.generationConfig?.continuationToken, "tok-hop-B");
     } finally {
-        proxy.close(); upstream.close();
+        proxy?.close(); upstream.close();
     }
 });
 
@@ -907,7 +908,7 @@ test("#6963 N (P1-6): token-keyed cache isolates same-fingerprint STOP/concurren
         const mismatchInner = JSON.parse(calls[6]!.raw).request as { contents: unknown[] };
         assert.match(JSON.stringify(mismatchInner.contents), /DIFFERENT Turn 0/, "mismatched fp with tok-iso-C must fall back to full pipeline instead of leaking Request A's contents");
     } finally {
-        proxy.close(); upstream.close();
+        proxy?.close(); upstream.close();
     }
 });
 
@@ -1011,7 +1012,7 @@ test("#6963 R4 P1-1: evicted continuationToken NEVER falls back to another same-
         assert.doesNotMatch(calls[evictedCallIdx]!.raw, /SIG-EV33/, "evicted tok-lru-0 must NEVER fall back to byFp and cross-talk SIG-EV33");
         assert.doesNotMatch(calls[evictedCallIdx]!.raw, /SIG-EV0/, "evicted tok-lru-0 must miss cache cleanly and run full pipeline");
     } finally {
-        proxy.close(); upstream.close();
+        proxy?.close(); upstream.close();
     }
 });
 
@@ -1140,6 +1141,166 @@ test("R5 P1-A: 70+ distinct fingerprints NEVER re-open blind byFp cross-talk, an
         assert.match(calls[idx2]!.raw, /SIG-HDR2/, "header-only tok-hdr-2 must replay SIG-HDR2");
         assert.doesNotMatch(calls[idx2]!.raw, /SIG-HDR1/, "header-only tok-hdr-2 must NOT cross-talk SIG-HDR1");
     } finally {
-        proxy.close(); upstream.close();
+        proxy?.close(); upstream.close();
+    }
+});
+
+test("R6-07 (P1-4) & P2-3: native CONTEXT_SUMMARY compaction preserves token-ownership lock (no post-compact byFp cross-talk) and exact header matcher rejects metadata headers", async () => {
+    // P2-3 unit checks: exact continuation-token header names only; fail closed on conflicting values.
+    assert.equal(
+        extractContinuationTokenFromHeaders({
+            "x-continuation-token-supported": "true",
+            "x-continuation-token-expiry": "decoy",
+            "x-goog-continuation-token": "real-tok-1",
+        }),
+        "real-tok-1",
+        "must ignore -supported/-expiry extension headers and pick exact x-goog-continuation-token",
+    );
+    assert.equal(
+        extractContinuationTokenFromHeaders({
+            "x-continuation-token-supported": "true",
+            "x-continuation-token-expiry": "decoy",
+        }),
+        undefined,
+        "extension headers alone must never be mistaken for a minted token",
+    );
+    assert.equal(
+        extractContinuationTokenFromHeaders({
+            "x-continuation-token": "tok-a",
+            "x-goog-continuation-token": "tok-b",
+        }),
+        undefined,
+        "conflicting exact continuation-token headers must fail closed",
+    );
+    assert.equal(
+        extractContinuationTokenFromHeaders({
+            "x-continuation-token": "tok-same",
+            "x-goog-continuation-token": "tok-same",
+        }),
+        "tok-same",
+        "identical exact headers remain accepted",
+    );
+
+    // R6-07 HTTP E2E: real token -> native <CONTEXT_SUMMARY> compaction reset -> same-fp tool STOP -> replay old token!
+    const calls: Call[] = [];
+    let phase: "before" | "compact" | "after" | "replay-old" = "before";
+    let step = 0;
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            calls.push({ path: req.url ?? "", raw });
+            if (phase === "before") {
+                res.writeHead(200, { "content-type": "text/event-stream" });
+                if (step === 0) {
+                    step = 1;
+                    res.write(sse(envelope({
+                        candidates: [{
+                            content: { role: "model", parts: [{ thought: true, text: "before-plan", thoughtSignature: "SIG-BEFORE-COMPACT" }, { functionCall: { id: "call_before", name: "acp_status", args: {} } }] },
+                            finishReason: "STOP",
+                        }],
+                    })));
+                } else {
+                    step = 0;
+                    res.write(sse(envelope({ ...gcr("before-cut", "MAX_TOKENS"), continuationToken: "tok-pre-compact" })));
+                }
+            } else if (phase === "compact") {
+                res.writeHead(200, { "content-type": "text/event-stream" });
+                res.write(sse(envelope(gcr("compacted-ok", "STOP"))));
+            } else if (phase === "after") {
+                res.writeHead(200, {
+                    "content-type": "text/event-stream",
+                    "x-continuation-token-supported": "true",
+                    "x-continuation-token-expiry": "decoy",
+                });
+                if (step === 0) {
+                    step = 1;
+                    res.write(sse(envelope({
+                        candidates: [{
+                            content: { role: "model", parts: [{ thought: true, text: "after-plan", thoughtSignature: "SIG-AFTER-COMPACT" }, { functionCall: { id: "call_after", name: "acp_status", args: {} } }] },
+                            finishReason: "STOP",
+                        }],
+                    })));
+                } else {
+                    step = 0;
+                    res.write(sse(envelope(gcr("after-done", "STOP"))));
+                }
+            } else {
+                res.writeHead(200, { "content-type": "text/event-stream" });
+                res.write(sse(envelope(gcr("old-tok-pipeline", "STOP"))));
+            }
+            res.end();
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    let proxy: http.Server | undefined;
+    try {
+        await once(upstream, "listening");
+        const upstreamPort = (upstream.address() as { port: number }).port;
+        proxy = await startProxy(upstreamPort);
+        await once(proxy, "listening");
+        const proxyPort = (proxy.address() as { port: number }).port;
+        const conv = "88776655-4433-4211-9988-776655443322";
+        const bodyF = () => v1Request({ convId: conv, tools: true, contents: contents("Review question") });
+
+        // 1. Pre-compact tool call mints real `tok-pre-compact` -> latches `session.metadata.v1ObservedMintedTokens = true`.
+        phase = "before";
+        step = 0;
+        const rBefore = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", bodyF());
+        assert.equal(rBefore.status, 200);
+        assert.match(rBefore.text, /tok-pre-compact/);
+
+        // Seed an old uncovered block so Antigravity native <CONTEXT_SUMMARY> triggers real `resetSessionCompression`!
+        const sess = getSession(conv);
+        assert.equal(sess.metadata.v1ObservedMintedTokens, true, "real minted token must latch persisted metadata flag");
+        sess.state.blocks.push({
+            blockId: "b1",
+            tier: 1,
+            summary: "pre-compact fold",
+            directMessageIds: ["h_1111111111111111", "h_2222222222222222"],
+            directBlockIds: [],
+            effectiveMessageIds: ["h_1111111111111111", "h_2222222222222222"],
+            compressedTokens: 500,
+            createdAt: Date.now(),
+            runId: "r1",
+            active: true,
+            survivedCount: 0,
+            generation: "young",
+        });
+
+        // 2. Native <CONTEXT_SUMMARY> triggers `reconcileNativeCompactionBoundary` -> `resetSessionCompression`.
+        phase = "compact";
+        const compactBody = v1Request({
+            convId: conv,
+            tools: true,
+            contents: [{
+                role: "user",
+                parts: [{
+                    text: "\x3cCONTEXT_SUMMARY>\nThe following is a summary of the conversation history that has been truncated to fit within the context window:\nprior summary\n\x3c/CONTEXT_SUMMARY>",
+                }],
+            }],
+        });
+        const rCompact = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", compactBody);
+        assert.equal(rCompact.status, 200);
+        assert.equal(sess.state.blocks.length, 0, "native compaction must reset pre-compact blocks");
+        assert.equal(sess.metadata.v1ObservedMintedTokens, true, "native compaction must NEVER clear v1ObservedMintedTokens");
+
+        // 3. Post-compact same-fingerprint request executes tool with SIG-AFTER-COMPACT and ordinary STOP.
+        phase = "after";
+        step = 0;
+        const rAfter = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", bodyF());
+        assert.equal(rAfter.status, 200);
+
+        // 4. Replaying pre-compact `tok-pre-compact` MUST NOT cross-talk SIG-AFTER-COMPACT!
+        phase = "replay-old";
+        const replayIdx = calls.length;
+        const rOld = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: conv, tools: true, contents: contents("Review question"), maxOutputTokens: 8192, token: { location: "generationConfig", value: "tok-pre-compact" } }));
+        assert.equal(rOld.status, 200);
+        assert.doesNotMatch(calls[replayIdx]!.raw, /SIG-AFTER-COMPACT/, "R6-07: pre-compact token must NEVER cross-talk post-compact tool signature/history");
+        assert.doesNotMatch(calls[replayIdx]!.raw, /SIG-BEFORE-COMPACT/, "R6-07: pre-compact token cache must stay invalidated after compaction");
+    } finally {
+        proxy?.close(); upstream.close();
     }
 });

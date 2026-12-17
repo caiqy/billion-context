@@ -3556,6 +3556,7 @@ async function handleRequest(
                     const fallbackCandidate =
                         tokenCandidate === undefined &&
                         v1Cache !== undefined &&
+                        session.metadata.v1ObservedMintedTokens !== true &&
                         !v1Cache.observedMintedTokens
                             ? v1Cache.byFp?.[v1InboundFp]
                             : undefined;
