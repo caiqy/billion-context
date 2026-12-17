@@ -467,7 +467,14 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     const ensureV1Cache = () => {
         if (prepared === null) return undefined;
         const t = prepared.session.transient ??= {};
-        return t.v1ContinuationReplay ??= { byToken: {}, tokenOrder: [], byFp: {}, order: [] };
+        return t.v1ContinuationReplay ??= {
+            byToken: {},
+            tokenOrder: [],
+            byFp: {},
+            order: [],
+            tokenBearingFps: {},
+            tokenBearingOrder: [],
+        };
     };
     const commitV1ContinuationReplayFallback = (fromLoopRebuild = false, loopCoreMessages?: CoreMessage[]): void => {
         const candidateBody = fromLoopRebuild ? pendingV1LoopReplayInner : pendingV1ReplayInner;
@@ -485,6 +492,9 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         const cache = ensureV1Cache();
         if (!entry || !cache) return;
         const fp = s.v1InboundFingerprint;
+        // P1-1: once a fingerprint has minted explicit response-body tokens,
+        // never populate a blind byFp fallback that an evicted token could hit.
+        if (cache.tokenBearingFps[fp]) return;
         cache.byFp[fp] = entry;
         cache.order = [...cache.order.filter((k) => k !== fp), fp];
         while (cache.order.length > 4) {
@@ -496,23 +506,30 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         if (v1CountTokensEgress || !token) return;
         const candidateBody = activeV1EgressInner ?? pendingV1ReplayInner;
         if (candidateBody === undefined) return;
-        const entry = buildV1ReplayEntry(candidateBody, loopCoreMessages);
+        const baseEntry = buildV1ReplayEntry(candidateBody, loopCoreMessages);
         const cache = ensureV1Cache();
-        if (!entry || !cache) return;
+        if (!baseEntry || !cache) return;
         const tokKey = v1ContinuationTokenKey(token);
+        const entry = { ...baseEntry, mintedTokenKey: tokKey };
         cache.byToken[tokKey] = entry;
         cache.tokenOrder = [...cache.tokenOrder.filter((k) => k !== tokKey), tokKey];
-        while (cache.tokenOrder.length > 8) {
+        while (cache.tokenOrder.length > 32) {
             const oldest = cache.tokenOrder.shift();
             if (oldest !== undefined) delete cache.byToken[oldest];
         }
-        // Keep byFp aligned with the minted token entry too.
+        // P1-1: mark this fingerprint as token-bearing and remove any blind
+        // byFp fallback entry so an evicted token misses cleanly instead of
+        // replaying a different request's tools/signatures.
         const fp = entry.requestFp;
-        cache.byFp[fp] = entry;
-        cache.order = [...cache.order.filter((k) => k !== fp), fp];
-        while (cache.order.length > 4) {
-            const oldest = cache.order.shift();
-            if (oldest !== undefined) delete cache.byFp[oldest];
+        cache.tokenBearingFps[fp] = true;
+        cache.tokenBearingOrder = [...cache.tokenBearingOrder.filter((k) => k !== fp), fp];
+        while (cache.tokenBearingOrder.length > 64) {
+            const oldestFp = cache.tokenBearingOrder.shift();
+            if (oldestFp !== undefined) delete cache.tokenBearingFps[oldestFp];
+        }
+        if (cache.byFp[fp] !== undefined) {
+            delete cache.byFp[fp];
+            cache.order = cache.order.filter((k) => k !== fp);
         }
     };
     const v1Wrap = (b: string | Buffer): string | Buffer => {

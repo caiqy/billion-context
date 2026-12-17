@@ -910,3 +910,107 @@ test("#6963 N (P1-6): token-keyed cache isolates same-fingerprint STOP/concurren
         proxy.close(); upstream.close();
     }
 });
+
+test("#6963 R4 P1-1: evicted continuationToken NEVER falls back to another same-fp request's tools/signatures, and LRU read hit keeps active token resident", async () => {
+    const calls: Call[] = [];
+    let phase: "mint-ev0" | "mint-fill" | "replay-ev0" | "evict-all" | "replay-evicted" = "mint-ev0";
+    let ev0Round = 0;
+    let fillSeq = 0;
+    let lastFillRound = 0;
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            calls.push({ path: req.url ?? "", raw });
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            if (phase === "mint-ev0") {
+                if (ev0Round === 0) {
+                    ev0Round = 1;
+                    res.write(sse(envelope({
+                        candidates: [{
+                            content: { role: "model", parts: [{ thought: true, text: "plan-ev0", thoughtSignature: "SIG-EV0" }, { functionCall: { id: "call_ev0", name: "acp_status", args: {} } }] },
+                            finishReason: "STOP",
+                        }],
+                    })));
+                } else {
+                    res.write(sse(envelope({ ...gcr("ev0-cut", "MAX_TOKENS"), continuationToken: "tok-lru-0" })));
+                }
+            } else if (phase === "mint-fill" || phase === "evict-all") {
+                const idx = ++fillSeq;
+                if (idx === 33 && lastFillRound === 0) {
+                    // Make the latest entry carry a distinct signature SIG-EV33 so any cross-talk is unmistakably detectable.
+                    lastFillRound = 1;
+                    res.write(sse(envelope({
+                        candidates: [{
+                            content: { role: "model", parts: [{ thought: true, text: "plan-ev33", thoughtSignature: "SIG-EV33" }, { functionCall: { id: "call_ev33", name: "acp_status", args: {} } }] },
+                            finishReason: "STOP",
+                        }],
+                    })));
+                } else {
+                    res.write(sse(envelope({ ...gcr(`fill-${idx}`, "MAX_TOKENS"), continuationToken: `tok-lru-${idx}` })));
+                }
+            } else {
+                res.write(sse(envelope(gcr("replay-done"))));
+            }
+            res.end();
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    const conv = "55443322-1111-4222-8333-444455556666";
+    try {
+        const sameBody = () => v1Request({ convId: conv, tools: true, contents: contents("LRU") });
+        // 1. Mint tok-lru-0 with SIG-EV0 tool round.
+        const r0 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", sameBody());
+        assert.equal(r0.status, 200);
+        assert.match(r0.text, /tok-lru-0/);
+
+        // 2. Mint 20 newer same-fp tokens (under 32 cap), then touch tok-lru-0 (LRU refresh!).
+        phase = "mint-fill";
+        for (let i = 0; i < 20; i++) {
+            const r = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", sameBody());
+            assert.equal(r.status, 200);
+        }
+        phase = "replay-ev0";
+        const touchCallIdx = calls.length;
+        const rTouch = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: conv, tools: true, contents: contents("LRU"), maxOutputTokens: 8192, token: { location: "generationConfig", value: "tok-lru-0" } }));
+        assert.equal(rTouch.status, 200);
+        assert.match(calls[touchCallIdx]!.raw, /SIG-EV0/, "tok-lru-0 must still be resident and replay SIG-EV0");
+
+        // 3. Mint 15 more tokens (total 35 since mint, but only 15 since LRU touch -> tok-lru-0 MUST STILL HIT!).
+        phase = "mint-fill";
+        for (let i = 0; i < 15; i++) {
+            const r = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", sameBody());
+            assert.equal(r.status, 200);
+        }
+        phase = "replay-ev0";
+        const afterLruCallIdx = calls.length;
+        const rAfterLru = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: conv, tools: true, contents: contents("LRU"), maxOutputTokens: 8192, token: { location: "generationConfig", value: "tok-lru-0" } }));
+        assert.equal(rAfterLru.status, 200);
+        assert.match(calls[afterLruCallIdx]!.raw, /SIG-EV0/, "LRU touch must keep tok-lru-0 resident past 32 total writes");
+
+        // 4. Now evict tok-lru-0 completely with 33 untouched same-fp tokens (including SIG-EV33).
+        phase = "evict-all";
+        for (let i = 0; i < 33; i++) {
+            const r = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", sameBody());
+            assert.equal(r.status, 200);
+        }
+        // 5. Replay evicted tok-lru-0: MUST fall through to full pipeline and NEVER cross-talk SIG-EV33!
+        phase = "replay-evicted";
+        const evictedCallIdx = calls.length;
+        const rEvicted = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: conv, tools: true, contents: contents("LRU"), maxOutputTokens: 8192, token: { location: "generationConfig", value: "tok-lru-0" } }));
+        assert.equal(rEvicted.status, 200);
+        assert.doesNotMatch(calls[evictedCallIdx]!.raw, /SIG-EV33/, "evicted tok-lru-0 must NEVER fall back to byFp and cross-talk SIG-EV33");
+        assert.doesNotMatch(calls[evictedCallIdx]!.raw, /SIG-EV0/, "evicted tok-lru-0 must miss cache cleanly and run full pipeline");
+    } finally {
+        proxy.close(); upstream.close();
+    }
+});

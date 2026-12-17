@@ -135,41 +135,43 @@ interface V1TruncateResult {
     fits: boolean;
 }
 
+function v1PartTokens(p: unknown): number {
+    if (typeof p === "string") return defaultCountTokens(p);
+    if (!p || typeof p !== "object") return 0;
+    const rec = p as Record<string, unknown>;
+    const t = rec.text;
+    if (
+        typeof t === "string" &&
+        rec.functionCall === undefined &&
+        rec.functionResponse === undefined &&
+        rec.inlineData === undefined &&
+        rec.fileData === undefined
+    ) {
+        return defaultCountTokens(t);
+    }
+    if (rec.inlineData !== undefined || rec.fileData !== undefined) {
+        // Media blobs (base64 inlineData / fileData) are billed as image/media
+        // tokens, NOT base64 text chars; count only non-media text if present.
+        return typeof t === "string" ? defaultCountTokens(t) : 0;
+    }
+    // Count functionCall / functionResponse payloads (including nested
+    // `response.data` business text that estimateRawBodyTokens skips),
+    // excluding opaque cryptographic thoughtSignature fields.
+    const { thoughtSignature: _s1, thought_signature: _s2, ...countable } = rec;
+    try {
+        return defaultCountTokens(JSON.stringify(countable));
+    } catch {
+        return typeof t === "string" ? defaultCountTokens(t) : 0;
+    }
+}
+
 function v1ContentTokens(entry: Record<string, unknown>): number {
     const parts = entry.parts;
     if (typeof parts === "string") return defaultCountTokens(parts);
     if (!Array.isArray(parts)) return 0;
     let tokens = 0;
     for (const p of parts) {
-        if (typeof p === "string") {
-            tokens += defaultCountTokens(p);
-        } else if (p && typeof p === "object") {
-            const rec = p as Record<string, unknown>;
-            const t = rec.text;
-            if (
-                typeof t === "string" &&
-                rec.functionCall === undefined &&
-                rec.functionResponse === undefined &&
-                rec.inlineData === undefined &&
-                rec.fileData === undefined
-            ) {
-                tokens += defaultCountTokens(t);
-            } else if (rec.inlineData !== undefined || rec.fileData !== undefined) {
-                // Media blobs (base64 inlineData / fileData) are billed as image/media
-                // tokens, NOT base64 text chars; count only non-media text if present.
-                if (typeof t === "string") tokens += defaultCountTokens(t);
-            } else {
-                // Count functionCall / functionResponse payloads (including nested
-                // `response.data` business text that estimateRawBodyTokens skips),
-                // excluding opaque cryptographic thoughtSignature fields.
-                const { thoughtSignature: _s1, thought_signature: _s2, ...countable } = rec;
-                try {
-                    tokens += defaultCountTokens(JSON.stringify(countable));
-                } catch {
-                    if (typeof t === "string") tokens += defaultCountTokens(t);
-                }
-            }
-        }
+        tokens += v1PartTokens(p);
     }
     return tokens;
 }
@@ -219,18 +221,26 @@ function salvageTrailingPartsForBudget(
     entry: Record<string, unknown>,
     budget: number,
 ): Record<string, unknown> | undefined {
+    if (budget <= 0) return undefined;
     const clean = hasFunctionResponsePart(entry) ? stripOrphanedFunctionResponses(entry) : entry;
     if (clean === undefined) return undefined;
-    if (v1ContentTokens(clean) <= budget) return clean;
     const parts = partsArrayOf(clean);
-    if (parts.length <= 1) return undefined;
-    const kept: unknown[] = [];
+    if (parts.length === 0) return undefined;
+    // P2-2 / P2-3: O(P) single reverse pass — skip any oversized part (e.g.
+    // `[functionResponse, "end", giant_text]` where the final part alone
+    // exceeds budget) instead of breaking early, then reverse once to preserve
+    // original part ordering.
+    const keptRev: unknown[] = [];
+    let used = 0;
     for (let i = parts.length - 1; i >= 0; i--) {
-        const candidate: Record<string, unknown> = { ...clean, parts: [parts[i], ...kept] };
-        if (v1ContentTokens(candidate) > budget) break;
-        kept.unshift(parts[i]);
+        const pt = v1PartTokens(parts[i]);
+        if (used + pt > budget) continue;
+        keptRev.push(parts[i]);
+        used += pt;
     }
-    return kept.length > 0 ? { ...clean, parts: kept } : undefined;
+    if (keptRev.length === 0) return undefined;
+    keptRev.reverse();
+    return { ...clean, parts: keptRev };
 }
 
 export function truncateV1ContentsForBudget(

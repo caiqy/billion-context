@@ -394,3 +394,25 @@ test("#6457 I (P2-3): mixed user([functionResponse, giant_text, short_instructio
     assert.doesNotMatch(serialized, /functionResponse/);
     assert.doesNotMatch(serialized, /GIANT_ATTACHED_DOC_/);
 });
+
+test("#6457 J (R4 P2-2): mixed user([functionResponse, short_instruction, trailing_giant_text]) skips oversized trailing part and salvages short instruction", () => {
+    const contents = [
+        { role: "user", parts: [{ text: "initial task" }] },
+        { role: "model", parts: [{ functionCall: { name: "read", args: { path: "big" } } }, { text: "M".repeat(4000) }] },
+        {
+            role: "user",
+            parts: [
+                { functionResponse: { name: "read", response: { output: "R".repeat(4000) } } },
+                { text: "END_INSTRUCTION_KEEP_ME" },
+                { text: "TRAILING_GIANT_BLOB_" + "G".repeat(12_000) },
+            ],
+        },
+    ];
+    const res = truncateV1ContentsForBudget(contents, 60);
+    assert.equal(res.truncated, true);
+    assert.equal(res.fits, true, "R4 P2-2: skipping oversized final part must salvage earlier fitting text part");
+    const serialized = JSON.stringify(res.contents);
+    assert.match(serialized, /END_INSTRUCTION_KEEP_ME/);
+    assert.doesNotMatch(serialized, /functionResponse/);
+    assert.doesNotMatch(serialized, /TRAILING_GIANT_BLOB_/);
+});

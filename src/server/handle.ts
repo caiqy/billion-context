@@ -3542,16 +3542,26 @@ async function handleRequest(
                     const v1Cache = session.transient?.v1ContinuationReplay;
                     const curModel = v1Model ?? googleModel;
                     const curPath = urlPath.split("?")[0];
-                    // P1-6: look up primarily by minted continuationToken hash
-                    // (immune to same-fp STOP/429/concurrent clobbering), with
-                    // full requestFp/model/urlPath secondary verification; fall
-                    // back to byFp only when the token was not observed in a
-                    // prior response body (e.g. header-only or synthetic leg 1).
+                    // P1-6 / P1-1: look up primarily by minted continuationToken
+                    // hash with true LRU touch on hit and full requestFp/model/
+                    // urlPath verification. Fall back to byFp ONLY for
+                    // fingerprints that have NEVER minted a response-body token
+                    // (header-only/synthetic leg 1) — never cross-talk an
+                    // evicted token onto a different same-fp entry.
                     const tokKey = v1ContinuationTokenKey(v1Cont.value);
                     const tokenCandidate = v1Cache?.byToken?.[tokKey];
+                    if (tokenCandidate !== undefined && v1Cache) {
+                        v1Cache.tokenOrder = [...v1Cache.tokenOrder.filter((k) => k !== tokKey), tokKey];
+                    }
+                    const fallbackCandidate =
+                        tokenCandidate === undefined &&
+                        v1Cache !== undefined &&
+                        !v1Cache.tokenBearingFps?.[v1InboundFp]
+                            ? v1Cache.byFp?.[v1InboundFp]
+                            : undefined;
                     const candidate = tokenCandidate !== undefined
                         ? (tokenCandidate.requestFp === v1InboundFp ? tokenCandidate : undefined)
-                        : v1Cache?.byFp?.[v1InboundFp];
+                        : (fallbackCandidate?.mintedTokenKey === undefined ? fallbackCandidate : undefined);
                     const modelMatches = !candidate?.model || !curModel || candidate.model === curModel;
                     const pathMatches = !candidate?.urlPath || !curPath || candidate.urlPath === curPath;
                     const v1Replay = candidate && modelMatches && pathMatches ? candidate : undefined;

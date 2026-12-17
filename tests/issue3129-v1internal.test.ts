@@ -815,3 +815,122 @@ test("P1-F: first-sight <CONTEXT_SUMMARY> with 0 prior blocks records v1Compacte
         upstream.close();
     }
 });
+
+test("R4 P0-1 HTTP E2E: short 2-message agent / custom_agent / checkpoint requests interleaved between full replays preserve established remintBindings", async () => {
+    const seenBodies: Array<Record<string, unknown>> = [];
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            try {
+                seenBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+            } catch { /* ignore */ }
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.end(`data: ${JSON.stringify({ response: { candidates: [{ content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 200, candidatesTokenCount: 10 } } })}\n\n`);
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    try {
+        const convId = "f4001000-1111-4222-8333-444455556666";
+        const base = v1Request({ convId, tools: true });
+        const baseReq = base.request as Record<string, unknown>;
+        const opening = { role: "user", parts: [{ text: "opening task prompt alpha" }] };
+        const firstAns = { role: "model", parts: [{ text: "first folded assistant response" }] };
+        const dupTurns = [
+            { role: "user", parts: [{ text: "repeated user turn one" }] },
+            { role: "model", parts: [{ text: "repeated model reply two" }] },
+            { role: "user", parts: [{ text: "repeated user turn three" }] },
+        ];
+        const freshAnchor = [
+            { role: "user", parts: [{ text: "fresh intermediate question" }] },
+            { role: "model", parts: [{ text: "fresh intermediate answer" }] },
+        ];
+        const fullContents = [
+            opening,
+            firstAns,
+            ...freshAnchor,
+            ...dupTurns,
+            { role: "user", parts: [{ text: "latest follow-up question" }] },
+        ];
+
+        // Seed session via initial full request so session exists with real derived ids.
+        const rSeed = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", {
+            ...base,
+            requestType: "agent",
+            request: { ...baseReq, contents: [opening, firstAns, ...dupTurns] },
+        });
+        assert.equal(rSeed.status, 200);
+        const session = getSession(convId);
+        const coveredIds = Object.keys(session.state.messageRefs.byRaw).filter((id) => session.state.messageRefs.byRaw[id] !== "m00001");
+        assert.equal(coveredIds.length, 4);
+        const dupCovered = coveredIds.slice(1);
+        session.state.blocks.push({
+            blockId: "b1",
+            runId: "r1",
+            tier: 1,
+            directMessageIds: coveredIds,
+            effectiveMessageIds: coveredIds,
+            summary: "folded history b1",
+            originalTokens: 400,
+            compressedTokens: 40,
+            createdAt: Date.now() - 10_000,
+            survivedCount: 0,
+            generation: "young",
+            active: true,
+        });
+        session.state.remintBindings = Object.fromEntries(dupCovered.map((id) => [id, `${id}_1`]));
+        let nextSeq = 10;
+        for (const id of dupCovered) {
+            const ref = `m${String(nextSeq++).padStart(5, "0")}`;
+            session.state.messageRefs.byRaw[`${id}_1`] = ref;
+            session.state.messageRefs.byRef[ref] = `${id}_1`;
+        }
+        session.state.lastPassIds = undefined; // simulate cold load
+
+        // 1. Full replay after cold load.
+        const rFull1 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", {
+            ...base,
+            requestType: "agent",
+            request: { ...baseReq, contents: fullContents },
+        });
+        assert.equal(rFull1.status, 200);
+        assert.equal(Object.keys(session.state.remintBindings ?? {}).length, 3);
+
+        // 2. Interleave short 2-message requests across agent, custom_agent, and checkpoint.
+        for (const reqType of ["agent", "custom_agent", "checkpoint"] as const) {
+            const rShort = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", {
+                ...base,
+                requestType: reqType,
+                request: { ...baseReq, contents: freshAnchor },
+            });
+            assert.equal(rShort.status, 200);
+            assert.equal(
+                Object.keys(session.state.remintBindings ?? {}).length,
+                3,
+                `short 2-msg ${reqType} request must NOT wipe established remintBindings`,
+            );
+        }
+
+        // 3. Subsequent full replay must still send all 3 legitimate duplicate turns upstream!
+        const beforeIdx = seenBodies.length;
+        const rFull2 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", {
+            ...base,
+            requestType: "agent",
+            request: { ...baseReq, contents: fullContents },
+        });
+        assert.equal(rFull2.status, 200);
+        const forwardedText = JSON.stringify(seenBodies[beforeIdx]);
+        assert.match(forwardedText, /repeated user turn one/);
+        assert.match(forwardedText, /repeated model reply two/);
+        assert.match(forwardedText, /repeated user turn three/);
+        assert.equal(Object.keys(session.state.remintBindings ?? {}).length, 3);
+    } finally {
+        proxy.close();
+        upstream.close();
+    }
+});
