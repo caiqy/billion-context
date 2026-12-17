@@ -335,6 +335,34 @@ function readContinuationToken(obj: Record<string, unknown>): { key: string; val
     return undefined;
 }
 
+export function v1ContinuationTokenKey(token: string): string {
+    return createHash("sha256").update(token).digest("hex").slice(0, 24);
+}
+
+/** Extract a minted continuation token from an unwrapped GenerateContentResponse
+ *  (or outer v1internal envelope) payload when present. */
+export function extractContinuationTokenFromResponse(obj: unknown): string | undefined {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return undefined;
+    const rec = obj as Record<string, unknown>;
+    const atRoot = readContinuationToken(rec);
+    if (atRoot !== undefined) return atRoot.value;
+    const inner = rec.response;
+    if (inner && typeof inner === "object" && !Array.isArray(inner)) {
+        const atInner = readContinuationToken(inner as Record<string, unknown>);
+        if (atInner !== undefined) return atInner.value;
+    }
+    const target = (inner && typeof inner === "object" && !Array.isArray(inner) ? inner : rec) as Record<string, unknown>;
+    if (Array.isArray(target.candidates)) {
+        for (const cand of target.candidates) {
+            if (cand && typeof cand === "object" && !Array.isArray(cand)) {
+                const atCand = readContinuationToken(cand as Record<string, unknown>);
+                if (atCand !== undefined) return atCand.value;
+            }
+        }
+    }
+    return undefined;
+}
+
 export function findV1Continuation(meta: Record<string, unknown>, inner: Record<string, unknown>): V1Continuation | undefined {
     const atMeta = readContinuationToken(meta);
     if (atMeta !== undefined) return { location: "meta", ...atMeta };
@@ -520,17 +548,34 @@ export function wrapV1SseFrame(frame: string): string {
 // whole JSON body. Mode is decided by the first non-whitespace byte (`{` → one
 // JSON document, otherwise SSE framed by blank lines), mirroring the google
 // adapter's own heuristic. Pass-through when nothing is enveloped.
-export function v1UnwrapStream(stream: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+export function v1UnwrapStream(
+    stream: ReadableStream<Uint8Array>,
+    onContinuationToken?: (token: string) => void,
+): ReadableStream<Uint8Array> {
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
     let buf = "";
     let mode: "unknown" | "sse" | "json" = "unknown";
+    const observePayload = (payload: string) => {
+        if (!onContinuationToken) return;
+        try {
+            const tok = extractContinuationTokenFromResponse(JSON.parse(payload));
+            if (tok !== undefined) onContinuationToken(tok);
+        } catch { /* ignore non-JSON */ }
+    };
+    const unwrapFrame = (frame: string): string => {
+        if (!onContinuationToken) return unwrapV1SseFrame(frame);
+        return mapDataPayload(frame, (payload) => {
+            observePayload(payload);
+            return unwrapV1ResponseJson(payload);
+        });
+    };
     const flushSse = (controller: TransformStreamDefaultController<Uint8Array>) => {
         let idx: number;
         while ((idx = buf.indexOf("\n\n")) >= 0) {
             const frame = buf.slice(0, idx);
             buf = buf.slice(idx + 2);
-            controller.enqueue(encoder.encode(unwrapV1SseFrame(frame) + "\n\n"));
+            controller.enqueue(encoder.encode(unwrapFrame(frame) + "\n\n"));
         }
     };
     return stream.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
@@ -549,8 +594,13 @@ export function v1UnwrapStream(stream: ReadableStream<Uint8Array>): ReadableStre
             buf += decoder.decode();
             buf = finalizeSseLineEndings(buf);
             if (buf.trim().length === 0) return;
-            if (mode === "json") controller.enqueue(encoder.encode(unwrapV1ResponseJson(buf.trim())));
-            else controller.enqueue(encoder.encode(unwrapV1SseFrame(buf)));
+            if (mode === "json") {
+                const trimmed = buf.trim();
+                observePayload(trimmed);
+                controller.enqueue(encoder.encode(unwrapV1ResponseJson(trimmed)));
+            } else {
+                controller.enqueue(encoder.encode(unwrapFrame(buf)));
+            }
         },
     }));
 }

@@ -57,7 +57,7 @@ import { diagnoseSuccessWithoutUsage, markDirty, releaseNudgeHold, rejectNudge, 
 import { adoptContentStore, ccrLoopConfig, commitRetrievalNotes, commitRetrievals, contentStoreOf, dropRetrievals } from "../store.js";
 import { emitStreamError } from "../stream-error.js";
 import { rewriteGoogleJsonResponseAsync } from "../stream-google.js";
-import { v1UnwrapStream, wrapV1Internal, wrapV1ResponseJson, wrapV1SseFrame } from "../v1internal.js";
+import { extractContinuationTokenFromResponse, v1ContinuationTokenKey, v1UnwrapStream, wrapV1Internal, wrapV1ResponseJson, wrapV1SseFrame } from "../v1internal.js";
 import { rewriteOpenaiJsonResponseAsync } from "../stream-openai.js";
 import { rewriteResponsesJsonResponseAsync } from "../stream-responses.js";
 import { observeResponsesTerminalState } from "../stream-terminal.js";
@@ -438,25 +438,21 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // request's cached leg-1 egress inner.
     const v1CountTokensEgress = typeof req.url === "string" && req.url.split("?")[0]?.endsWith("/v1internal:countTokens");
     let pendingV1ReplayInner: string | undefined;
+    let activeV1EgressInner: string | undefined;
+    let activeV1CoreMessages: CoreMessage[] | undefined;
     let pendingV1LoopReplayInner: string | undefined;
     let v1RebuiltRoundSent = false;
-    const commitV1ContinuationReplay = (fromLoopRebuild = false): void => {
-        const candidateBody = fromLoopRebuild ? pendingV1LoopReplayInner : pendingV1ReplayInner;
-        if (v1CountTokensEgress || candidateBody === undefined) return;
+    const buildV1ReplayEntry = (candidateBody: string, coreMessagesOverride?: CoreMessage[]) => {
         const s = prepared;
-        if (s === null || !s.v1InboundFingerprint) return;
-        if (!fromLoopRebuild && s.isV1ContinuationReplay === true) return;
-        const fp = s.v1InboundFingerprint;
-        const t = s.session.transient ??= {};
-        const cache = t.v1ContinuationReplay ??= { byFp: {}, order: [] };
-        cache.byFp[fp] = {
+        if (s === null || !s.v1InboundFingerprint) return undefined;
+        return {
             body: candidateBody,
             at: Date.now(),
-            requestFp: fp,
+            requestFp: s.v1InboundFingerprint,
             model: s.model ?? s.google?.model,
             urlPath: typeof req.url === "string" ? req.url.split("?")[0] : undefined,
             compressInjected: s.compressInjected,
-            processedMessages: s.processedMessages,
+            processedMessages: coreMessagesOverride ?? activeV1CoreMessages ?? s.processedMessages,
             originalMessages: s.originalMessages,
             resolvedOriginalMessages: s.resolvedOriginalMessages,
             google: s.google,
@@ -467,12 +463,57 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             pluginMode: s.pluginMode,
             mcpDialectNote: s.mcpDialectNote,
         };
+    };
+    const ensureV1Cache = () => {
+        if (prepared === null) return undefined;
+        const t = prepared.session.transient ??= {};
+        return t.v1ContinuationReplay ??= { byToken: {}, tokenOrder: [], byFp: {}, order: [] };
+    };
+    const commitV1ContinuationReplayFallback = (fromLoopRebuild = false, loopCoreMessages?: CoreMessage[]): void => {
+        const candidateBody = fromLoopRebuild ? pendingV1LoopReplayInner : pendingV1ReplayInner;
+        if (v1CountTokensEgress || candidateBody === undefined) return;
+        const s = prepared;
+        if (s === null || !s.v1InboundFingerprint) return;
+        // Track the active accepted egress body/messages for THIS request so
+        // any minted continuationToken (even on leg 2/3) records exact bytes.
+        activeV1EgressInner = candidateBody;
+        if (loopCoreMessages !== undefined) activeV1CoreMessages = loopCoreMessages;
+        else if (!fromLoopRebuild) activeV1CoreMessages = s.processedMessages;
+        if (fromLoopRebuild) pendingV1LoopReplayInner = undefined;
+        if (!fromLoopRebuild && s.isV1ContinuationReplay === true) return;
+        const entry = buildV1ReplayEntry(candidateBody, activeV1CoreMessages);
+        const cache = ensureV1Cache();
+        if (!entry || !cache) return;
+        const fp = s.v1InboundFingerprint;
+        cache.byFp[fp] = entry;
         cache.order = [...cache.order.filter((k) => k !== fp), fp];
         while (cache.order.length > 4) {
             const oldest = cache.order.shift();
             if (oldest !== undefined) delete cache.byFp[oldest];
         }
-        if (fromLoopRebuild) pendingV1LoopReplayInner = undefined;
+    };
+    const commitV1ContinuationReplayForToken = (token: string, loopCoreMessages?: CoreMessage[]): void => {
+        if (v1CountTokensEgress || !token) return;
+        const candidateBody = activeV1EgressInner ?? pendingV1ReplayInner;
+        if (candidateBody === undefined) return;
+        const entry = buildV1ReplayEntry(candidateBody, loopCoreMessages);
+        const cache = ensureV1Cache();
+        if (!entry || !cache) return;
+        const tokKey = v1ContinuationTokenKey(token);
+        cache.byToken[tokKey] = entry;
+        cache.tokenOrder = [...cache.tokenOrder.filter((k) => k !== tokKey), tokKey];
+        while (cache.tokenOrder.length > 8) {
+            const oldest = cache.tokenOrder.shift();
+            if (oldest !== undefined) delete cache.byToken[oldest];
+        }
+        // Keep byFp aligned with the minted token entry too.
+        const fp = entry.requestFp;
+        cache.byFp[fp] = entry;
+        cache.order = [...cache.order.filter((k) => k !== fp), fp];
+        while (cache.order.length > 4) {
+            const oldest = cache.order.shift();
+            if (oldest !== undefined) delete cache.byFp[oldest];
+        }
     };
     const v1Wrap = (b: string | Buffer): string | Buffer => {
         if (!v1Active || typeof b !== "string") return b;
@@ -2560,24 +2601,25 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // GenerateContentResponse, and wrap every frame written back to the client
     // (including bili's synthesized acp_status / Compressed markers) into the
     // {"response":...} envelope Antigravity's language_server requires.
-    // #3129 / P1-8: upstream accepted the leg-1 request (2xx); commit the staged
-    // continuation replay entry before streaming back to the client so any
-    // follow-up continuationToken leg finds the exact accepted bytes + tool ctx.
-    if (v1Active && prepared !== null) {
-        commitV1ContinuationReplay();
-        installV1ResponseFramer(res);
-        if (responseBody) responseBody = v1UnwrapStream(responseBody);
-    }
-    // We only rewrite when THIS request actually had the compress tool
-    // injected (per-request). Non-injected requests (OpenAI title-gen
-    // exclusion, ACP_NO_INJECT_TOOL, auto-mode classifier bypass) must NOT
-    // enter the compress loop — but their chat SSE still gets render-tag
-    // echo stripping (#460) below, so history-borne tags echoed in model
-    // prose cannot leak to the client and amplify via its replay.
     const useRewriter =
         prepared !== null &&
         prepared.compressInjected &&
         prepared.processedMessages.length > 0;
+    // #3129 / P1-5 / P1-6: upstream accepted leg 1 (2xx); stage activeV1EgressInner
+    // (and byFp fallback for header-only/synthetic legs). Token-keyed primary
+    // entries (`byToken`) are committed ONLY when upstream actually mints a
+    // continuationToken — via `onMintedContinuationToken` inside the compress
+    // loop, or via `v1UnwrapStream` / JSON parse on non-loop branches.
+    if (v1Active && prepared !== null) {
+        commitV1ContinuationReplayFallback();
+        installV1ResponseFramer(res);
+        if (responseBody) {
+            responseBody = v1UnwrapStream(
+                responseBody,
+                !useRewriter ? (tok) => commitV1ContinuationReplayForToken(tok) : undefined,
+            );
+        }
+    }
     if (!useRewriter || prepared === null) {
         // #2328: pipes cite the first upstream response's HTTP identity.
         const upstreamMeta: UpstreamMeta = {
@@ -2900,7 +2942,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 // single adoption point or parseStream sees no candidates, and commit
                 // the rebuilt round-2+ inner on HTTP 2xx so any continuationToken
                 // minted by that round replays against the exact round-2+ body.
-                { url: upstreamUrl, headers: reqHeaders, model: throttleModel, wireTransform, onLoopFetchAccepted: v1Active ? ({ isSameRequestRetry }) => { if (!isSameRequestRetry) commitV1ContinuationReplay(true); } : undefined, resign: applyResign, egress: (b) => runEgress(b, "loop", reqHeaders), responseStreamTransform: v1Active ? v1UnwrapStream : undefined },
+                { url: upstreamUrl, headers: reqHeaders, model: throttleModel, wireTransform, onLoopFetchAccepted: v1Active ? ({ isSameRequestRetry, coreMessages }) => { if (!isSameRequestRetry) commitV1ContinuationReplayFallback(true, coreMessages); } : undefined, onMintedContinuationToken: v1Active ? ({ token, coreMessages }) => { commitV1ContinuationReplayForToken(token, coreMessages); } : undefined, resign: applyResign, egress: (b) => runEgress(b, "loop", reqHeaders), responseStreamTransform: v1Active ? v1UnwrapStream : undefined },
                 adapter,
                 systemPrompt,
                 clientAbort.signal,
@@ -2958,6 +3000,10 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             let text = Buffer.from(buf).toString("utf8");
             try {
                 let json = JSON.parse(text) as Record<string, unknown>;
+                if (v1Active) {
+                    const minted = extractContinuationTokenFromResponse(json);
+                    if (minted !== undefined) commitV1ContinuationReplayForToken(minted);
+                }
                 if (prepared.protocol === "responses" && prepared.responsesTextProtocol) {
                     const requestBody = JSON.parse(typeof body === "string" ? body : body.toString("utf8")) as Record<string, unknown>;
                     const requestHeaders = buildForwardHeaders(headers);

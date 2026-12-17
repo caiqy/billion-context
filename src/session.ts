@@ -15,10 +15,12 @@ import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import type { FoldReconcileResult } from "./fold-reconcile.js";
 import type { UnpromptedGateState } from "./unprompted-gate.js";
 
-/** P1-8: cached leg-1 v1internal egress entry keyed by client input fingerprint
- *  so a continuation leg replays byte-identical upstream bytes while keeping
- *  proxy-tool execution context (`compressInjected` + messages) intact and
- *  preventing cross-request cache clobbering within the same session. */
+/** P1-8 / P1-5 / P1-6: cached v1internal egress entry so a continuation leg
+ *  replays byte-identical upstream bytes while keeping full loop history
+ *  (`processedMessages` including prior proxy tool rounds + thoughtSignatures)
+ *  intact. Indexed primarily by minted continuationToken hash (`byToken`) so
+ *  same-fingerprint STOP/429/concurrent requests can never clobber a minted
+ *  token's entry, with a `byFp` fallback for header-only/synthetic leg-1 tokens. */
 interface V1ContinuationReplayEntry {
     body: string;
     at: number;
@@ -39,6 +41,8 @@ interface V1ContinuationReplayEntry {
 }
 
 interface V1ContinuationReplayCache {
+    byToken: Record<string, V1ContinuationReplayEntry>;
+    tokenOrder: string[];
     byFp: Record<string, V1ContinuationReplayEntry>;
     order: string[];
 }

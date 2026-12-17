@@ -732,3 +732,181 @@ test("#6963 L (P1-I): terminalExtra never leaks round-1 continuationToken across
         proxy.close(); upstream.close();
     }
 });
+
+test("#6963 M (P1-5): multi-hop continuation tool chain (T1+SIGT1 -> tokA -> T2+SIGT2 -> tokB -> leg 3) preserves complete loop history", async () => {
+    const calls: Call[] = [];
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            const idx = calls.length;
+            calls.push({ path: req.url ?? "", raw });
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            if (idx === 0) {
+                // Leg 1 round 1: signed proxy tool T1.
+                res.write(sse(envelope({
+                    candidates: [{
+                        content: {
+                            role: "model",
+                            parts: [
+                                { thought: true, text: "thinking-1", thoughtSignature: "SIG-T1" },
+                                { functionCall: { id: "call_t1", name: "acp_status", args: {} }, thoughtSignature: "SIG-T1" },
+                            ],
+                        },
+                        finishReason: "STOP",
+                    }],
+                })));
+            } else if (idx === 1) {
+                // Leg 1 round 2: MAX_TOKENS minting tokA.
+                res.write(sse(envelope({ ...gcr("part-a", "MAX_TOKENS"), continuationToken: "tok-hop-A" })));
+            } else if (idx === 2) {
+                // Leg 2 round 1 (carrying tokA): signed proxy tool T2.
+                res.write(sse(envelope({
+                    candidates: [{
+                        content: {
+                            role: "model",
+                            parts: [
+                                { thought: true, text: "thinking-2", thoughtSignature: "SIG-T2" },
+                                { functionCall: { id: "call_t2", name: "acp_status", args: {} }, thoughtSignature: "SIG-T2" },
+                            ],
+                        },
+                        finishReason: "STOP",
+                    }],
+                })));
+            } else if (idx === 3) {
+                // Leg 2 round 2: MAX_TOKENS minting tokB.
+                res.write(sse(envelope({ ...gcr("part-b", "MAX_TOKENS"), continuationToken: "tok-hop-B" })));
+            } else {
+                // Leg 3 (carrying tokB): final STOP.
+                res.write(sse(envelope(gcr("final-done"))));
+            }
+            res.end();
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    const conv = "55443322-1111-4222-8333-444455556666";
+    try {
+        const leg1 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: conv, tools: true, requestId: `agent/${conv}/1` }));
+        assert.equal(leg1.status, 200);
+        assert.match(leg1.text, /tok-hop-A/);
+
+        const leg2 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: conv, tools: true, requestId: `agent/${conv}/2`, maxOutputTokens: 8192, token: { location: "generationConfig", value: "tok-hop-A" } }));
+        assert.equal(leg2.status, 200);
+        assert.match(leg2.text, /tok-hop-B/);
+
+        const leg3 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: conv, tools: true, requestId: `agent/${conv}/3`, maxOutputTokens: 16384, token: { location: "generationConfig", value: "tok-hop-B" } }));
+        assert.equal(leg3.status, 200);
+        assert.match(leg3.text, /final-done/);
+
+        assert.equal(calls.length, 5);
+        // Leg 2 round 2 (calls[3]) and Leg 3 replay (calls[4]) must BOTH retain SIG-T1 + T1 AND SIG-T2 + T2.
+        const leg2Round2Raw = calls[3]!.raw;
+        const leg3Raw = calls[4]!.raw;
+        for (const [label, body] of [["leg2-round2", leg2Round2Raw], ["leg3-replay", leg3Raw]] as const) {
+            assert.match(body, /SIG-T1/, `${label} must retain SIG-T1 from hop 1`);
+            assert.match(body, /call_t1/, `${label} must retain T1 call from hop 1`);
+            assert.match(body, /SIG-T2/, `${label} must retain SIG-T2 from hop 2`);
+            assert.match(body, /call_t2/, `${label} must retain T2 call from hop 2`);
+        }
+        const leg3Inner = JSON.parse(leg3Raw).request as { contents: unknown[]; generationConfig?: Record<string, unknown> };
+        const leg2R2Inner = JSON.parse(leg2Round2Raw).request as { contents: unknown[] };
+        assert.deepEqual(leg3Inner.contents, leg2R2Inner.contents, "leg 3 replay must match leg 2 round 2 contents verbatim");
+        assert.equal(leg3Inner.generationConfig?.continuationToken, "tok-hop-B");
+    } finally {
+        proxy.close(); upstream.close();
+    }
+});
+
+test("#6963 N (P1-6): token-keyed cache isolates same-fingerprint STOP/concurrent requests and rejects mismatched fingerprints", async () => {
+    const calls: Call[] = [];
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            const idx = calls.length;
+            calls.push({ path: req.url ?? "", raw });
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            if (idx === 0) {
+                // Request A round 1: executes acp_status -> rebuilds round 2 (3+ contents).
+                res.write(sse(envelope({
+                    candidates: [{
+                        content: { role: "model", parts: [{ functionCall: { id: "call_iso_a", name: "acp_status", args: {} } }] },
+                        finishReason: "STOP",
+                    }],
+                })));
+            } else if (idx === 1) {
+                // Request A round 2: mints tokC against the expanded tool-round body.
+                res.write(sse(envelope({ ...gcr("req-a-cut", "MAX_TOKENS"), continuationToken: "tok-iso-C" })));
+            } else if (idx === 2) {
+                // Interleaved Request B with IDENTICAL fingerprint returns plain STOP (no token!).
+                res.write(sse(envelope(gcr("req-b-plain-stop"))));
+            } else if (idx === 3) {
+                // Interleaved Request C with IDENTICAL fingerprint mints a different token tokD (1-round body).
+                res.write(sse(envelope({ ...gcr("req-c-cut", "MAX_TOKENS"), continuationToken: "tok-iso-D" })));
+            } else {
+                res.write(sse(envelope(gcr("replay-ok"))));
+            }
+            res.end();
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    const conv = "44332211-1111-4222-8333-444455556666";
+    try {
+        const sameBody = () => v1Request({ convId: conv, tools: true, contents: contents("ISO") });
+        // 1. Request A mints tok-iso-C after proxy tool round.
+        const rA = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", sameBody());
+        assert.equal(rA.status, 200);
+        assert.match(rA.text, /tok-iso-C/);
+
+        // 2. Request B (identical fp) finishes with plain STOP — must NOT clobber tok-iso-C.
+        const rB = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", sameBody());
+        assert.equal(rB.status, 200);
+
+        // 3. Request C (identical fp) mints tok-iso-D on round 1 — must NOT clobber tok-iso-C.
+        const rC = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", sameBody());
+        assert.equal(rC.status, 200);
+        assert.match(rC.text, /tok-iso-D/);
+
+        // 4. Replay tok-iso-C: must hit Request A's exact tool-round body (calls[1]), NOT Request B/C's shorter body!
+        const rReplayC = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: conv, tools: true, contents: contents("ISO"), maxOutputTokens: 8192, token: { location: "generationConfig", value: "tok-iso-C" } }));
+        assert.equal(rReplayC.status, 200);
+        const aRound2Inner = JSON.parse(calls[1]!.raw).request as { contents: unknown[] };
+        const replayCInner = JSON.parse(calls[4]!.raw).request as { contents: unknown[]; generationConfig?: Record<string, unknown> };
+        assert.deepEqual(replayCInner.contents, aRound2Inner.contents, "P1-6: tok-iso-C must replay Request A's exact tool-round contents despite same-fp STOP and tok-iso-D");
+        assert.equal(replayCInner.generationConfig?.continuationToken, "tok-iso-C");
+
+        // 5. Replay tok-iso-D: must hit Request C's exact round-1 body (calls[3]).
+        const rReplayD = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: conv, tools: true, contents: contents("ISO"), maxOutputTokens: 8192, token: { location: "generationConfig", value: "tok-iso-D" } }));
+        assert.equal(rReplayD.status, 200);
+        const cRound1Inner = JSON.parse(calls[3]!.raw).request as { contents: unknown[] };
+        const replayDInner = JSON.parse(calls[5]!.raw).request as { contents: unknown[]; generationConfig?: Record<string, unknown> };
+        assert.deepEqual(replayDInner.contents, cRound1Inner.contents, "P1-6: tok-iso-D must replay Request C's own round-1 contents");
+        assert.notDeepEqual(replayDInner.contents, replayCInner.contents);
+
+        // 6. Mismatched fingerprint carrying tok-iso-C must NOT replay Request A's body (secondary fp guard).
+        const rMismatch = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: conv, tools: true, contents: contents("DIFFERENT"), maxOutputTokens: 8192, token: { location: "generationConfig", value: "tok-iso-C" } }));
+        assert.equal(rMismatch.status, 200);
+        const mismatchInner = JSON.parse(calls[6]!.raw).request as { contents: unknown[] };
+        assert.match(JSON.stringify(mismatchInner.contents), /DIFFERENT Turn 0/, "mismatched fp with tok-iso-C must fall back to full pipeline instead of leaking Request A's contents");
+    } finally {
+        proxy.close(); upstream.close();
+    }
+});

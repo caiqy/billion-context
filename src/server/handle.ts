@@ -66,7 +66,7 @@ import { DecompressedTooLargeError, decodeRequestBody, IngestBodyTooLargeError }
 import { matchModelEndpoint } from "../model-endpoints.js";
 import { autoModeForgeEnabled, dshAuthoredCompactionEnabled, egressPlaneGateOn, imageRescaleEnabled, limitsDecodedBytes as knobLimitsDecodedBytes, limitsIngestBytes as knobLimitsIngestBytes, noInjectTool as knobNoInjectTool, pluginBypassOverride, rawDumpDir as knobRawDumpDir } from "../knobs.js";
 import { buildForgeResponse, classifierForgeVariant, estimateCjkTokens, isAutoModeClassifier, requestText, summarizeAction } from "../auto-mode-forge.js";
-import { estimateV1SideRequestTokens, extractConversationId, findV1Continuation, isV1BackgroundSideRequest, isV1InternalRequest, spliceV1ContinuationInner, truncateV1ContentsForBudget, unwrapV1Internal, v1ContinuationRequestFingerprint, wrapV1Internal } from "../v1internal.js";
+import { estimateV1SideRequestTokens, extractConversationId, findV1Continuation, isV1BackgroundSideRequest, isV1InternalRequest, spliceV1ContinuationInner, truncateV1ContentsForBudget, unwrapV1Internal, v1ContinuationRequestFingerprint, v1ContinuationTokenKey, wrapV1Internal } from "../v1internal.js";
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_EGRESS_MESSAGE, NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
 import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
@@ -3542,7 +3542,16 @@ async function handleRequest(
                     const v1Cache = session.transient?.v1ContinuationReplay;
                     const curModel = v1Model ?? googleModel;
                     const curPath = urlPath.split("?")[0];
-                    const candidate = v1Cache?.byFp?.[v1InboundFp];
+                    // P1-6: look up primarily by minted continuationToken hash
+                    // (immune to same-fp STOP/429/concurrent clobbering), with
+                    // full requestFp/model/urlPath secondary verification; fall
+                    // back to byFp only when the token was not observed in a
+                    // prior response body (e.g. header-only or synthetic leg 1).
+                    const tokKey = v1ContinuationTokenKey(v1Cont.value);
+                    const tokenCandidate = v1Cache?.byToken?.[tokKey];
+                    const candidate = tokenCandidate !== undefined
+                        ? (tokenCandidate.requestFp === v1InboundFp ? tokenCandidate : undefined)
+                        : v1Cache?.byFp?.[v1InboundFp];
                     const modelMatches = !candidate?.model || !curModel || candidate.model === curModel;
                     const pathMatches = !candidate?.urlPath || !curPath || candidate.urlPath === curPath;
                     const v1Replay = candidate && modelMatches && pathMatches ? candidate : undefined;

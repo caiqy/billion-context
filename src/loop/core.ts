@@ -303,10 +303,15 @@ export interface RequestOptions {
      *  degraded retry, rebuilt rounds — so re-sent bodies carry the same
      *  compat the initial forward() applied. Returns the body to serialize. */
     wireTransform?: (body: Record<string, unknown>, opts?: { isSameRequestRetry?: boolean }) => Record<string, unknown>;
-    /** P1-H: invoked right after a loop upstream fetch returns HTTP 2xx so
-     *  v1internal can commit a newly rebuilt round-2+ egress body for any
-     *  subsequent continuationToken leg minted by that round. */
-    onLoopFetchAccepted?: (opts: { isSameRequestRetry: boolean }) => void;
+    /** P1-H / P1-5: invoked right after a loop upstream fetch returns HTTP 2xx
+     *  so v1internal can promote the accepted round-2+ egress body and exact
+     *  loop `coreMessages` snapshot before parsing the response stream. */
+    onLoopFetchAccepted?: (opts: { isSameRequestRetry: boolean; coreMessages: CoreMessage[] }) => void;
+    /** P1-5 / P1-6: invoked right when the loop delivers a terminal completion
+     *  carrying an upstream-minted `continuationToken`, passing the exact
+     *  `coreMessages` snapshot for that round so token-keyed replay preserves
+     *  multi-round proxy tool calls and thought signatures across legs. */
+    onMintedContinuationToken?: (opts: { token: string; coreMessages: CoreMessage[] }) => void;
     /** #3280: ingress counterpart of wireTransform — applied to every
      *  loop-originated response stream at the single adoption point
      *  (adoptUpstream) so round-2+ consumers parse the STANDARD wire shape
@@ -716,7 +721,7 @@ export async function* runCompressLoop(
         respResult: { response: Response; clearTimer: () => void },
         isSameRequestRetry = false,
     ): ReadableStream<Uint8Array> => {
-        requestOptions.onLoopFetchAccepted?.({ isSameRequestRetry });
+        requestOptions.onLoopFetchAccepted?.({ isSameRequestRetry, coreMessages: [...coreMessages] });
         let body = respResult.response.body as ReadableStream<Uint8Array>;
         if (activeClearTimer) activeClearTimer();
         activeClearTimer = respResult.clearTimer;
@@ -1738,6 +1743,20 @@ export async function* runCompressLoop(
                     return;
                 }
                 if (!truncatedDone && streamError === undefined && finishReason !== "failed" && finishReason !== "incomplete" && finishReason !== "error" && !signal?.aborted) ctx.reply?.save();
+                if (!signal?.aborted) {
+                    const mintedToken =
+                        typeof terminalExtra?.continuationToken === "string" && terminalExtra.continuationToken.length > 0
+                            ? terminalExtra.continuationToken
+                            : typeof terminalExtra?.continuation_token === "string" && terminalExtra.continuation_token.length > 0
+                                ? terminalExtra.continuation_token
+                                : undefined;
+                    if (mintedToken !== undefined) {
+                        requestOptions.onMintedContinuationToken?.({
+                            token: mintedToken,
+                            coreMessages: [...coreMessages],
+                        });
+                    }
+                }
                 // A passthrough round already streamed the upstream's own finish
                 // chunk + [DONE] verbatim (original id + order); re-emitting a
                 // regenerated completion would duplicate them.
@@ -1752,6 +1771,18 @@ export async function* runCompressLoop(
             if (round >= MAX_LOOP_ROUNDS) {
                 ctx.log(`[acp-loop] round ${round} hit MAX_LOOP_ROUNDS; completing gracefully`);
                 loggerLog("warn", `[acp-loop] loop limit (${MAX_LOOP_ROUNDS}) reached; completing gracefully`);
+                const mintedToken =
+                    typeof terminalExtra?.continuationToken === "string" && terminalExtra.continuationToken.length > 0
+                        ? terminalExtra.continuationToken
+                        : typeof terminalExtra?.continuation_token === "string" && terminalExtra.continuation_token.length > 0
+                            ? terminalExtra.continuation_token
+                            : undefined;
+                if (mintedToken !== undefined) {
+                    requestOptions.onMintedContinuationToken?.({
+                        token: mintedToken,
+                        coreMessages: [...coreMessages],
+                    });
+                }
                 yield adapter.emitCompletion({ finishReason: "length", usage, terminalExtra });
                 return;
             }
