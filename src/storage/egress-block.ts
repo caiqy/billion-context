@@ -73,12 +73,13 @@ import { baseIdOf, type CompressionState, type CompressionBlock } from "acp-kern
 /**
  * The bounded kstate residual (D4): the CompressionState fields that are NOT
  * derivable from the egress message flow + block flow. These ride on every
- * I/U/B row as `kstate_json` so a fork/rollback reconstructs the full kstate
+ * I/U/D/K row as `kstate_json` so a fork/rollback reconstructs the full kstate
  * from (message flow → messageRefs/tokenSnapshot/tsStamps) + (block flow →
  * blocks) + (this sidecar → the residual). `lastPassIds` is deliberately
  * EXCLUDED — it is a self-heal field (one pass of 0.0.95 semantics on a
  * restart, then rewritten) and was 652.5KB of the measured 674KB kstate_json.
- * The residual is <2KB in practice (latches/records are small and bounded).
+ * Latches/records stay small while `remintBindings` is pruned losslessly to
+ * live targets so cold reload never drops active disambiguation identities.
  */
 export const KSTATE_RESIDUAL_FIELDS = [
     "viewLatches", "emergencyTruncateLatch", "absorbed", "rules", "nudge",
@@ -185,28 +186,6 @@ export function egressBlockLastKstate(
         )
         .get(sessionId) as { kstate_json?: string | null } | undefined;
     return typeof row?.kstate_json === "string" ? row.kstate_json : null;
-}
-
-/** P2-1: when all blocks have already been deleted (`current.size === 0`) so
- *  no `U` op target exists in `egress_block_state`, refresh the latest
- *  `egress_block_flow` row's kstate sidecar in place so an explicit clear (or
- *  update) of `remintBindings` survives cold reload even while the flow view
- *  still contains live messages. Earlier rows remain untouched for point forks. */
-export function egressBlockUpdateLatestKstate(
-    db: SqliteDatabase,
-    sessionId: string,
-    kstateJson: string,
-): boolean {
-    const row = db
-        .prepare(
-            "SELECT op_seq FROM egress_block_flow WHERE session_id = ? ORDER BY op_seq DESC LIMIT 1",
-        )
-        .get(sessionId) as { op_seq?: number } | undefined;
-    if (row?.op_seq === undefined) return false;
-    db.prepare(
-        "UPDATE egress_block_flow SET kstate_json = ? WHERE session_id = ? AND op_seq = ?",
-    ).run(kstateJson, sessionId, row.op_seq);
-    return true;
 }
 
 /** Serialize the kstate residual from the persisted `kstateJson` (the
@@ -718,9 +697,21 @@ interface EgressBlockDeleteOp {
      * contained: replay needs nothing but the flow. */
     snapshot: EgressBlockSnapshot;
 }
-export type EgressBlockOp = EgressBlockInsertOp | EgressBlockUpdateOp | EgressBlockDeleteOp;
+/** Append-only kstate-residual-only checkpoint event (P0-4): records a
+ *  residual change (such as `remintBindings` update or explicit clear) in
+ *  `egress_block_flow` inside the atomic fold transaction WITHOUT mutating
+ *  earlier flow rows or touching `egress_block_state`. Works identically with
+ *  0 live blocks, 0 prior block rows, and historical watermark point-forks. */
+interface EgressBlockKstateOp {
+    type: "K";
+}
+export type EgressBlockOp =
+    | EgressBlockInsertOp
+    | EgressBlockUpdateOp
+    | EgressBlockDeleteOp
+    | EgressBlockKstateOp;
 
-type EgressBlockRowType = "I" | "U" | "D";
+type EgressBlockRowType = "I" | "U" | "D" | "K";
 
 interface EgressBlockRow {
     op_seq: number;
@@ -916,6 +907,7 @@ export function egressBlockAppendBody(
     const current = egressBlockView(db, sessionId);
     let live = current.size;
     for (const op of ops) {
+        if (op.type === "K") continue;
         const existing = current.get(op.blockId);
         if (op.type === "I") {
             if (existing !== undefined) throw new EgressBlockCorruptError(sessionId, `duplicate I for block ${op.blockId}`);
@@ -930,6 +922,10 @@ export function egressBlockAppendBody(
     for (let i = 0; i < ops.length; i++) {
         const op = ops[i];
         const opSeq = firstOpSeq + i;
+        if (op.type === "K") {
+            db.prepare(INSERT_BLOCK_FLOW).run(sessionId, opSeq, wm, "K", null, "{}", kstateJson, nowMs);
+            continue;
+        }
         const payload = JSON.stringify(op.snapshot);
         db.prepare(INSERT_BLOCK_FLOW).run(sessionId, opSeq, wm, op.type, op.blockId, payload, kstateJson, nowMs);
         if (op.type === "I") {
@@ -1050,6 +1046,9 @@ export function egressBlockReplay(
             if (typeof row.block_id !== "string") throw new EgressBlockCorruptError(sessionId, `delete at op_seq=${row.op_seq} has no block_id`);
             if (!blocks.has(row.block_id)) throw new EgressBlockCorruptError(sessionId, `delete target ${row.block_id} missing at op_seq=${row.op_seq}`);
             blocks.delete(row.block_id);
+        } else if (row.row_type === "K") {
+            // Append-only kstate-residual-only checkpoint: `kstate` already
+            // absorbed `row.kstate_json` above; live blocks stay untouched.
         } else {
             throw new EgressBlockCorruptError(sessionId, `unknown row_type ${String(row.row_type)} at op_seq=${row.op_seq}`);
         }

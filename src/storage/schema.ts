@@ -621,7 +621,7 @@ CREATE TABLE IF NOT EXISTS egress_block_flow (
     session_id TEXT NOT NULL,
     op_seq INTEGER NOT NULL,
     flow_op_seq INTEGER NOT NULL DEFAULT 0,
-    row_type TEXT NOT NULL CHECK (row_type IN ('I','U','D')),
+    row_type TEXT NOT NULL CHECK (row_type IN ('I','U','D','K')),
     block_id TEXT,
     payload TEXT NOT NULL,
     kstate_json TEXT,
@@ -863,6 +863,28 @@ export function migrateSchema(db: {
             db.exec("DROP TABLE IF EXISTS egress_block_flow");
             db.exec("DROP TABLE IF EXISTS egress_block_state");
             db.exec(EGRESS_BLOCK_DDL);
+        });
+    } else if (!blockFlowSql.includes("'K'")) {
+        // Lossless in-place schema upgrade: widen row_type CHECK to allow
+        // append-only 'K' (kstate-residual-only) events while preserving every
+        // existing egress_block_flow row verbatim for replay & point-fork.
+        db.transaction(() => {
+            db.exec(`CREATE TABLE egress_block_flow__v2 (
+                session_id TEXT NOT NULL,
+                op_seq INTEGER NOT NULL,
+                flow_op_seq INTEGER NOT NULL DEFAULT 0,
+                row_type TEXT NOT NULL CHECK (row_type IN ('I','U','D','K')),
+                block_id TEXT,
+                payload TEXT NOT NULL,
+                kstate_json TEXT,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (session_id, op_seq)
+            )`);
+            db.exec(`INSERT INTO egress_block_flow__v2 (session_id, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at)
+                     SELECT session_id, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at FROM egress_block_flow`);
+            db.exec("DROP TABLE egress_block_flow");
+            db.exec("ALTER TABLE egress_block_flow__v2 RENAME TO egress_block_flow");
+            db.exec("CREATE INDEX IF NOT EXISTS idx_egress_block_flow_block ON egress_block_flow (session_id, block_id)");
         });
     }
     // 2×2 (#5874 brief, element-level world): the L1 world carries the

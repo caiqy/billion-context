@@ -48,7 +48,7 @@ import {
     diffBlockSet,
     egressBlockAppend,
     egressBlockLastKstate,
-    egressBlockUpdateLatestKstate,
+    remintBindingsChangedInResidual,
     egressBlockReplay,
     egressBlockView,
     egressPointFork,
@@ -2455,14 +2455,18 @@ export class UnifiedStore {
                         });
                     }
                     const blockOps = diffBlockSet(prevBlocks, currentBlocks);
+                    const liveIds: string[] = [];
+                    for (const r of input.refs) liveIds.push(r.rawId);
+                    for (const snap of currentBlocks.values()) {
+                        for (const id of snap.effectiveMessageIds ?? []) liveIds.push(id);
+                    }
+                    const kstateResidual = serializeKstateResidualFromKstateJson(s.kstateJson, liveIds);
                     if (blockOps.length > 0) {
-                        const liveIds: string[] = [];
-                        for (const r of input.refs) liveIds.push(r.rawId);
-                        for (const snap of currentBlocks.values()) {
-                            for (const id of snap.effectiveMessageIds ?? []) liveIds.push(id);
-                        }
-                        const kstateResidual = serializeKstateResidualFromKstateJson(s.kstateJson, liveIds);
                         this.egressBlockAppendOps(s.sessionId, blockOps, kstateResidual, Date.now());
+                    } else if (remintBindingsChangedInResidual(this.egressBlockLastKstate(s.sessionId), kstateResidual)) {
+                        // P2-5 / P0-4: persist residual-only changes during ingest/rollback
+                        // via an append-only 'K' event even when block snapshots match.
+                        this.egressBlockAppendOps(s.sessionId, [{ type: "K" }], kstateResidual, Date.now());
                     }
                 }
             }
@@ -3415,10 +3419,6 @@ export class UnifiedStore {
 
     egressBlockLastKstate(sessionId: string): string | null {
         return egressBlockLastKstate(this.db, sessionId);
-    }
-
-    egressBlockUpdateLatestKstate(sessionId: string, kstateJson: string): boolean {
-        return egressBlockUpdateLatestKstate(this.db, sessionId, kstateJson);
     }
 
     /** Fork/rollback reconstruction of the block set at the block's OWN

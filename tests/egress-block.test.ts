@@ -24,7 +24,6 @@ import { migrateSchema } from "../src/storage/schema.ts";
 import {
     egressBlockAppend,
     egressBlockLastKstate,
-    egressBlockUpdateLatestKstate,
     egressBlockView,
     egressBlockReplay,
     egressPointFork,
@@ -37,7 +36,9 @@ import {
     type EgressBlockOp,
     type EgressBlockSnapshot,
 } from "../src/storage/egress-block.ts";
-import { egressAppendTurn, egressStateView, egressStateAt } from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressStateView, egressStateAt, egressRowHighWater, egressMessageHighWater, EgressConcurrentWriteError } from "../src/storage/egress-state.ts";
+import { egressAppendFoldTurn } from "../src/storage/egress-fold.ts";
+import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { createInitialState, type CompressionBlock } from "acp-kernel";
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -411,9 +412,21 @@ test("corrupt: D on missing target throws", () => {
     } finally { close(H); }
 });
 
-test("P2-1 & P3-2: remintBindings explicit clearing, live-target validation, and residual bounding", () => {
+test("P0-4 / P0-B / P2-2: atomic versioned K residual events preserve stale-baseSeq atomicity, point-fork replayability, zero-block persistence, and lossless binding pruning", () => {
     const H = open();
     try {
+        const makeStore = (): EgressOpLogStore => ({
+            egressStateView: (sid) => egressStateView(H.db, sid),
+            egressStateMaxSeq: (sid) => egressRowHighWater(H.db, sid),
+            egressStateMaxRid: (sid) => egressMessageHighWater(H.db, sid),
+            egressAppendTurn: (sid, ops, baseSeq, nowMs) => egressAppendTurn(H.db, sid, ops, nowMs, { baseSeq }),
+            egressAppendFold: (sid, ops, baseSeq, nowMs, block) => egressAppendFoldTurn(H.db, sid, ops, nowMs, { baseSeq }, block),
+            egressBlockView: (sid) => egressBlockView(H.db, sid),
+            egressBlockLastKstate: (sid) => egressBlockLastKstate(H.db, sid),
+            egressBlockAppendOps: (sid, ops, kstateJson, nowMs) => egressBlockAppend(H.db, sid, ops, kstateJson, nowMs),
+        });
+        const store = makeStore();
+
         const S = "sess-remint-residual";
         const stateWithBinding = createInitialState();
         stateWithBinding.messageRefs.byRaw["h_aaaaaaaaaaaaaaaa_1"] = "m00002";
@@ -437,10 +450,8 @@ test("P2-1 & P3-2: remintBindings explicit clearing, live-target validation, and
         const prevKstate = egressBlockLastKstate(H.db, S);
         assert.equal(remintBindingsChangedInResidual(prevKstate, kstateTurn2), true);
 
-        // Emit explicit sidecar update U so cold reload sees cleared bindings.
-        egressBlockAppend(H.db, S, [
-            { type: "U", blockId: "b1", snapshot: snap({ active: false }) },
-        ], kstateTurn2, 2_000);
+        // Emit append-only K residual event so cold reload sees cleared bindings.
+        egressBlockAppend(H.db, S, [{ type: "K" }], kstateTurn2, 2_000);
 
         const replay = egressBlockReplay(H.db, S, 2);
         const overlay = rebuildEgressKstateOverlay(replay, []);
@@ -467,23 +478,96 @@ test("P2-1 & P3-2: remintBindings explicit clearing, live-target validation, and
         const lossless = JSON.parse(serializeKstateResidual(many)) as { remintBindings?: Record<string, string> };
         assert.equal(Object.keys(lossless.remintBindings ?? {}).length, 200, "all 200 live disambiguation bindings must survive losslessly");
 
-        // P2-1: zero blocks + non-empty live view still persists explicit clear of remintBindings.
-        const SZero = "sess-remint-zero-blocks";
-        egressBlockAppend(H.db, SZero, [
-            { type: "I", blockId: "b1", snapshot: snap({ active: true }) },
-        ], kstateTurn1, 1_000);
-        // Delete the only block while remintBindings is still present on the D row.
-        egressBlockAppend(H.db, SZero, [
-            { type: "D", blockId: "b1", snapshot: snap({ reaped: true }) },
-        ], kstateTurn1, 2_000);
-        assert.equal(egressBlockView(H.db, SZero).size, 0);
-        assert.equal(remintBindingsChangedInResidual(egressBlockLastKstate(H.db, SZero), kstateTurn2), true);
-        assert.equal(egressBlockUpdateLatestKstate(H.db, SZero, kstateTurn2), true);
-        const zeroReplay = egressBlockReplay(H.db, SZero, 2);
-        const zeroOverlay = rebuildEgressKstateOverlay(zeroReplay, [
-            { rid: 2, msgid: "h_aaaaaaaaaaaaaaaa_1", type: "text", role: "user", tokens: 5, bytes: "{}", opSeq: 1, ts: 1 },
-        ]);
-        assert.equal(zeroOverlay["remintBindings"], undefined, "P2-1: cleared remintBindings must persist even when 0 blocks remain and live view still holds A_1");
+        // P0-4 Counterexample A (stale baseSeq atomicity via REAL recordEgressTurn -> egressAppendFoldTurn):
+        const SStale = "sess-p04-stale";
+        egressAppendTurn(H.db, SStale, [
+            { type: "I", rid: 1, after: null, msgid: "", tokens: 5, typeTag: "text", role: "user", bytes: JSON.stringify({ id: "h_aaaaaaaaaaaaaaaa_1", role: "user", contentType: "text", text: "a1" }) },
+        ], 1_000, { baseSeq: 0 });
+        egressBlockAppend(H.db, SStale, [{ type: "I", blockId: "b1", snapshot: snap({ active: true }) }], kstateTurn1, 1_000);
+        egressBlockAppend(H.db, SStale, [{ type: "D", blockId: "b1", snapshot: snap({ reaped: true }) }], kstateTurn1, 2_000);
+        assert.equal(egressBlockView(H.db, SStale).size, 0);
+        const beforeMaxBlockOp = (H.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?").get(SStale) as { mx: number }).mx;
+        assert.throws(() => {
+            recordEgressTurn({
+                store,
+                sessionId: SStale,
+                prev: egressStateView(H.db, SStale),
+                conversation: [
+                    { id: "h_aaaaaaaaaaaaaaaa_1", role: "user", contentType: "text", text: "a1" },
+                    { id: "h_bbbbbbbbbbbbbbbb", role: "user", contentType: "text", text: "b" },
+                ],
+                systemText: undefined,
+                blockLedger: { state: createInitialState(), blockContents: new Map() },
+                baseSeq: 0, // intentionally stale (actual flow op_seq is 1)
+                nowMs: 3_000,
+            });
+        }, EgressConcurrentWriteError);
+        const afterMaxBlockOp = (H.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?").get(SStale) as { mx: number }).mx;
+        assert.equal(afterMaxBlockOp, beforeMaxBlockOp, "stale baseSeq failure must NOT append any block/K row");
+        const staleAfterOverlay = rebuildEgressKstateOverlay(
+            egressBlockReplay(H.db, SStale, afterMaxBlockOp),
+            egressStateView(H.db, SStale),
+        );
+        assert.deepEqual(staleAfterOverlay["remintBindings"], { h_aaaaaaaaaaaaaaaa: "h_aaaaaaaaaaaaaaaa_1" }, "stale baseSeq failure must preserve existing remintBindings untouched");
+
+        // P0-4 Counterexample B (historical watermark point-fork determinism before & after zero-block clear):
+        const wm1 = egressRowHighWater(H.db, SStale);
+        egressPointFork(H.db, SStale, "child-wm1-before", wm1);
+        const c1BlockMax = (H.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?").get("child-wm1-before") as { mx: number }).mx;
+        const c1Overlay = rebuildEgressKstateOverlay(
+            egressBlockReplay(H.db, "child-wm1-before", c1BlockMax),
+            egressStateView(H.db, "child-wm1-before"),
+        );
+        // Now commit message B + explicit clear with current baseSeq (wm1).
+        recordEgressTurn({
+            store,
+            sessionId: SStale,
+            prev: egressStateView(H.db, SStale),
+            conversation: [
+                { id: "h_aaaaaaaaaaaaaaaa_1", role: "user", contentType: "text", text: "a1" },
+                { id: "h_bbbbbbbbbbbbbbbb", role: "user", contentType: "text", text: "b" },
+            ],
+            systemText: undefined,
+            blockLedger: { state: createInitialState(), blockContents: new Map() },
+            baseSeq: wm1,
+            nowMs: 4_000,
+        });
+        // Latest replay at wm2 sees cleared bindings.
+        const wm2BlockMax = (H.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?").get(SStale) as { mx: number }).mx;
+        const wm2Overlay = rebuildEgressKstateOverlay(
+            egressBlockReplay(H.db, SStale, wm2BlockMax),
+            egressStateView(H.db, SStale),
+        );
+        assert.equal(wm2Overlay["remintBindings"], undefined, "watermark 2 must see cleared remintBindings");
+        // Second point-fork at wm1 MUST match child1 byte-for-byte!
+        egressPointFork(H.db, SStale, "child-wm1-after", wm1);
+        const c2BlockMax = (H.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?").get("child-wm1-after") as { mx: number }).mx;
+        const c2Overlay = rebuildEgressKstateOverlay(
+            egressBlockReplay(H.db, "child-wm1-after", c2BlockMax),
+            egressStateView(H.db, "child-wm1-after"),
+        );
+        assert.deepEqual(c2Overlay["remintBindings"], c1Overlay["remintBindings"], "point-fork at wm1 before and after wm2 clear must yield identical remintBindings");
+        assert.deepEqual(c2Overlay["remintBindings"], { h_aaaaaaaaaaaaaaaa: "h_aaaaaaaaaaaaaaaa_1" });
+
+        // P0-4 Counterexample C (brand-new zero-block session with ZERO prior block rows):
+        const SNever = "sess-p04-never-had-blocks";
+        recordEgressTurn({
+            store,
+            sessionId: SNever,
+            prev: [],
+            conversation: [{ id: "h_aaaaaaaaaaaaaaaa_1", role: "user", contentType: "text", text: "a1" }],
+            systemText: undefined,
+            blockLedger: { state: stateWithBinding, blockContents: new Map() },
+            baseSeq: 0,
+            nowMs: 5_000,
+        });
+        const neverMax = (H.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?").get(SNever) as { mx: number }).mx;
+        assert.equal(neverMax, 1, "zero-block session with no prior block rows must record append-only K row");
+        const neverOverlay = rebuildEgressKstateOverlay(
+            egressBlockReplay(H.db, SNever, neverMax),
+            egressStateView(H.db, SNever),
+        );
+        assert.deepEqual(neverOverlay["remintBindings"], { h_aaaaaaaaaaaaaaaa: "h_aaaaaaaaaaaaaaaa_1" });
 
         // P2-2: serializeKstateResidualFromKstateJson prunes dead targets identically to serializeKstateResidual.
         const kstateRaw = JSON.stringify({
@@ -498,5 +582,27 @@ test("P2-1 & P3-2: remintBindings explicit clearing, live-target validation, and
         assert.deepEqual(fromJson.remintBindings, {
             h_aaaaaaaaaaaaaaaa: "h_aaaaaaaaaaaaaaaa_1",
         }, "P2-2: rollback/ingest serializer must prune dead remintBindings targets identically to live serializer");
+
+        // Lossless schema migration check: legacy CHECK (row_type IN ('I','U','D')) upgrades without losing rows.
+        const { db: legacyDb } = openSqliteDatabase(":memory:");
+        try {
+            legacyDb.exec(`CREATE TABLE egress_block_flow (
+                session_id TEXT NOT NULL, op_seq INTEGER NOT NULL, flow_op_seq INTEGER NOT NULL DEFAULT 0,
+                row_type TEXT NOT NULL CHECK (row_type IN ('I','U','D')),
+                block_id TEXT, payload TEXT NOT NULL, kstate_json TEXT, created_at INTEGER NOT NULL,
+                PRIMARY KEY (session_id, op_seq)
+            ); CREATE TABLE egress_block_state (
+                session_id TEXT NOT NULL, block_id TEXT NOT NULL, pos INTEGER NOT NULL, op_seq INTEGER NOT NULL,
+                flow_op_seq INTEGER NOT NULL DEFAULT 0, payload TEXT NOT NULL, created_at INTEGER NOT NULL,
+                PRIMARY KEY (session_id, block_id)
+            );`);
+            legacyDb.prepare("INSERT INTO egress_block_flow VALUES ('s-mig', 1, 1, 'I', 'b1', ?, ?, 1000)").run(JSON.stringify(snap()), kstateTurn1);
+            migrateSchema(legacyDb);
+            assert.equal((legacyDb.prepare("SELECT COUNT(*) AS c FROM egress_block_flow WHERE session_id = 's-mig'").get() as { c: number }).c, 1, "migration must preserve existing block_flow rows");
+            egressBlockAppend(legacyDb, "s-mig", [{ type: "K" }], kstateTurn2, 2_000);
+            assert.equal(egressBlockReplay(legacyDb, "s-mig", 2).kstate, kstateTurn2);
+        } finally {
+            legacyDb.close();
+        }
     } finally { close(H); }
 });
