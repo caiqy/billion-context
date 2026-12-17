@@ -417,10 +417,13 @@ test("P0-4 / P0-B / P2-2: atomic versioned K residual events preserve stale-base
     try {
         const makeStore = (): EgressOpLogStore => ({
             egressStateView: (sid) => egressStateView(H.db, sid),
+            egressStateViewAt: (sid, x) => egressStateAt(H.db, sid, x),
             egressStateMaxSeq: (sid) => egressRowHighWater(H.db, sid),
             egressStateMaxRid: (sid) => egressMessageHighWater(H.db, sid),
             egressAppendTurn: (sid, ops, baseSeq, nowMs) => egressAppendTurn(H.db, sid, ops, nowMs, { baseSeq }),
             egressAppendFold: (sid, ops, baseSeq, nowMs, block) => egressAppendFoldTurn(H.db, sid, ops, nowMs, { baseSeq }, block),
+            egressFlowWalkBack: () => null,
+            egressStateTruncateAfter: () => 0,
             egressBlockView: (sid) => egressBlockView(H.db, sid),
             egressBlockLastKstate: (sid) => egressBlockLastKstate(H.db, sid),
             egressBlockAppendOps: (sid, ops, kstateJson, nowMs) => egressBlockAppend(H.db, sid, ops, kstateJson, nowMs),

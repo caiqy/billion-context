@@ -705,11 +705,11 @@ interface EgressBlockDeleteOp {
 interface EgressBlockKstateOp {
     type: "K";
 }
-export type EgressBlockOp =
+type EgressBlockChangeOp =
     | EgressBlockInsertOp
     | EgressBlockUpdateOp
-    | EgressBlockDeleteOp
-    | EgressBlockKstateOp;
+    | EgressBlockDeleteOp;
+export type EgressBlockOp = EgressBlockChangeOp | EgressBlockKstateOp;
 
 type EgressBlockRowType = "I" | "U" | "D" | "K";
 
@@ -848,8 +848,8 @@ function parseSnapshot(sessionId: string, opSeq: number, payload: string): Egres
 export function diffBlockSet(
     prev: Map<string, EgressBlockSnapshot>,
     next: Map<string, EgressBlockSnapshot>,
-): EgressBlockOp[] {
-    const ops: EgressBlockOp[] = [];
+): EgressBlockChangeOp[] {
+    const ops: EgressBlockChangeOp[] = [];
     for (const [blockId, snap] of next) {
         const old = prev.get(blockId);
         if (old === undefined) {
