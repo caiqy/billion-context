@@ -942,7 +942,7 @@ test("R5 P0-B: prepareGoogle preserves verified remintBindings when old 'done'/'
     try {
         for (const mode of ["off", "warn", "repair"] as const) {
             process.env.BILI_FOLD_RECONCILE = mode;
-            const session = getSession(`r5-p0b-prepare-${mode}-${Date.now()}`, cfg);
+            const session = getSession(`r5-p0b-prepare-${mode}-${Date.now()}`);
             const rawHistory: GoogleRequestBody = {
                 contents: [
                     { role: "user", parts: [{ text: "original" }] },
@@ -967,6 +967,7 @@ test("R5 P0-B: prepareGoogle preserves verified remintBindings when old 'done'/'
                 runId: "r1",
                 active: true,
                 survivedCount: 0,
+                generation: "young",
             });
             converted.forEach((m, i) => {
                 const ref = `m${String(i + 1).padStart(5, "0")}`;

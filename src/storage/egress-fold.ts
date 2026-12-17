@@ -38,6 +38,9 @@ import { egressAppendTurnBody } from "./egress-state.js";
 export interface EgressFoldBlockWrite {
     ops: EgressBlockOp[];
     kstateJson: string | null;
+    /** P2-A: optional optimistic concurrency guard on the block clock (`op_seq`)
+     *  for residual-only `K` writes under an unchanged message watermark. */
+    expectedBlockOpSeq?: number;
 }
 
 /** One transaction, both planes: the message batch (`ops`, may be empty)
@@ -56,7 +59,7 @@ export function egressAppendFoldTurn(
     return db.transaction(() => {
         const stamped = egressAppendTurnBody(db, sessionId, ops, nowMs, guard);
         if (block !== null && block.ops.length > 0) {
-            egressBlockAppendBody(db, sessionId, block.ops, block.kstateJson, nowMs);
+            egressBlockAppendBody(db, sessionId, block.ops, block.kstateJson, nowMs, block.expectedBlockOpSeq);
         }
         return stamped;
     });

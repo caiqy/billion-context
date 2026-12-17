@@ -21,6 +21,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
+import { UnifiedStore } from "../src/storage/store.ts";
+import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
 import {
     egressBlockAppend,
     egressBlockLastKstate,
@@ -642,6 +644,7 @@ test("R5 P0-A: FULL(394) -> SHORT(2-msg) -> SQLite reload -> FULL preserves all 
             runId: "r1",
             active: true,
             survivedCount: 0,
+            generation: "young",
         });
         stateFull.remintBindings = {};
         stateFull.remintProvenance = {};
@@ -764,4 +767,106 @@ test("R5 P0-A: FULL(394) -> SHORT(2-msg) -> SQLite reload -> FULL preserves all 
             "absent binding without attested provenance must NOT be resurrected on cold reload",
         );
     } finally { close(H); }
+});
+
+test("R5 P1-D & P2-A: steady-state zero-block ingestSession emits K on every residual change, and dual-clock point-fork / expectedBlockOpSeq enforce exact K precision", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "egress-p1d-"));
+    try {
+        const dbPath = path.join(dir, "index.db");
+        const store = UnifiedStore.open(dbPath);
+        const { db } = openSqliteDatabase(dbPath);
+        try {
+            const sid = "sess-r5-p1d-ingest";
+            const rawA = "h_aaaaaaaaaaaaaaaa";
+            const targetA1 = "h_aaaaaaaaaaaaaaaa_1";
+            // Seed live egress view with targetA1 so overlay validates targetA1 cleanly.
+            store.egressAppendTurn(
+                sid,
+                [{ type: "I", rid: 1, after: null, msgid: "", tokens: 5, typeTag: "text", role: "user", bytes: JSON.stringify({ id: targetA1, role: "user", contentType: "text", text: "a1" }) }],
+                0,
+                1_000,
+            );
+            const runIngest = (step: number, withBinding: boolean): void => {
+                const state = createInitialState();
+                state.messageRefs.byRaw[targetA1] = "m00001";
+                state.messageRefs.byRef["m00001"] = targetA1;
+                if (withBinding) {
+                    state.remintBindings = { [rawA]: targetA1 };
+                    state.remintProvenance = { [rawA]: `v:${targetA1}` };
+                }
+                const legacy: LegacySessionLike = {
+                    id: sid,
+                    createdAt: 1_000,
+                    lastSeen: 1_000 + step * 100,
+                    meta: { label: sid, protocol: "google", upstreamOrigin: "https://cloudcode-pa.googleapis.com" },
+                    stats: { requests: step },
+                    metadata: { egressAuthority: true },
+                    state: state as never,
+                    blockContents: new Map(),
+                    lastMessages: [{ id: targetA1, role: "user", contentType: "text", text: "a1" }],
+                    lastMessagesFolded: false,
+                };
+                const plan = planIngest(legacy);
+                const wrote = store.ingestSession(plan);
+                assert.equal(wrote, true, `ingest #${step} must succeed`);
+            };
+            const inspectRestored = () => {
+                const lastK = store.egressBlockLastKstate(sid);
+                const maxSeq = (db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?").get(sid) as { mx: number }).mx;
+                const overlay = rebuildEgressKstateOverlay(
+                    egressBlockReplay(db, sid, maxSeq),
+                    store.egressStateView(sid),
+                );
+                return { maxSeq, lastK, bindings: overlay["remintBindings"] };
+            };
+
+            // 4 consecutive steady-state (blocks=[]) ingests alternating set/clear/set/clear:
+            runIngest(1, true);
+            const r1 = inspectRestored();
+            assert.equal(r1.maxSeq, 1);
+            assert.deepEqual(r1.bindings, { [rawA]: targetA1 });
+
+            runIngest(2, false);
+            const r2 = inspectRestored();
+            assert.equal(r2.maxSeq, 2, "ingest #2 (steady-state 0-block clear) must append K at op_seq=2");
+            assert.equal(r2.bindings, undefined, "ingest #2 clear must restore undefined");
+
+            runIngest(3, true);
+            const r3 = inspectRestored();
+            assert.equal(r3.maxSeq, 3, "ingest #3 (steady-state 0-block set) must append K at op_seq=3");
+            assert.deepEqual(r3.bindings, { [rawA]: targetA1 });
+
+            runIngest(4, false);
+            const r4 = inspectRestored();
+            assert.equal(r4.maxSeq, 4, "ingest #4 (steady-state 0-block clear) must append K at op_seq=4");
+            assert.equal(r4.bindings, undefined, "ingest #4 clear must restore undefined");
+
+            // P2-A: exact dual-clock point-fork under SAME flow_op_seq=1 across K op_seq 1/2/3/4!
+            for (const [kSeq, expected] of [[1, { [rawA]: targetA1 }], [2, undefined], [3, { [rawA]: targetA1 }], [4, undefined]] as const) {
+                const childId = `child-k-${kSeq}`;
+                egressPointFork(db, sid, childId, 1, { maxBlockOpSeq: kSeq });
+                const cMax = (db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?").get(childId) as { mx: number }).mx;
+                assert.equal(cMax, kSeq, `dual-clock fork at maxBlockOpSeq=${kSeq} must copy exactly ${kSeq} block rows`);
+                const cOverlay = rebuildEgressKstateOverlay(
+                    egressBlockReplay(db, childId, cMax),
+                    egressStateView(db, childId),
+                );
+                assert.deepEqual(cOverlay["remintBindings"], expected, `dual-clock fork at maxBlockOpSeq=${kSeq} must reproduce exact residual`);
+            }
+
+            // P2-A: expectedBlockOpSeq rejects concurrent K race under unchanged message watermark.
+            assert.throws(() => {
+                egressAppendFoldTurn(db, sid, [], 9_000, { baseSeq: 1 }, {
+                    ops: [{ type: "K" }],
+                    kstateJson: "{}",
+                    expectedBlockOpSeq: 2, // stale: block log is already at 4!
+                });
+            }, EgressBlockCorruptError);
+        } finally {
+            db.close();
+            store.close();
+        }
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
 });

@@ -84,7 +84,19 @@ function checkBlockPlane(tag: string): void {
     assert.ok(flowCount >= prevBlockFlowCount, `${tag}: the block flow shrank (${prevBlockFlowCount} → ${flowCount}) — 7773 invariant 1`);
     prevBlockFlowCount = flowCount;
     const types = (db.prepare("SELECT DISTINCT row_type AS t FROM egress_block_flow WHERE session_id = ? ORDER BY t").all(S) as { t: string }[]).map((r) => r.t);
-    assert.ok(types.every((t) => t === "I" || t === "U" || t === "D"), `${tag}: retired row type in the block flow: ${types.join(",")}`);
+    assert.ok(types.every((t) => t === "I" || t === "U" || t === "D" || t === "K"), `${tag}: retired row type in the block flow: ${types.join(",")}`);
+    // P3-A: dense block op_seq (1..flowCount) and strict K-row invariants.
+    const seqRows = db.prepare("SELECT op_seq, row_type, block_id, payload, kstate_json FROM egress_block_flow WHERE session_id = ? ORDER BY op_seq ASC").all(S) as Array<{ op_seq: number; row_type: string; block_id: string | null; payload: string; kstate_json: string | null }>;
+    for (let i = 0; i < seqRows.length; i++) {
+        const r = seqRows[i]!;
+        assert.equal(r.op_seq, i + 1, `${tag}: block flow op_seq must stay dense (expected ${i + 1}, got ${r.op_seq})`);
+        if (r.row_type === "K") {
+            assert.equal(r.block_id, null, `${tag}: K row at op_seq=${r.op_seq} must have block_id IS NULL`);
+            assert.equal(r.payload, "{}", `${tag}: K row at op_seq=${r.op_seq} must carry payload="{}"`);
+            assert.ok(typeof r.kstate_json === "string", `${tag}: K row at op_seq=${r.op_seq} must carry parseable kstate_json`);
+            assert.doesNotThrow(() => JSON.parse(r.kstate_json!), `${tag}: K row kstate_json must be valid JSON`);
+        }
+    }
     const blocks = egressBlockView(db, S);
     const stateCount = (db.prepare("SELECT COUNT(*) AS n FROM egress_block_state WHERE session_id = ?").get(S) as { n: number }).n;
     assert.equal(stateCount, blocks.size, `${tag}: block state row count ${stateCount} != live block count ${blocks.size}`);
@@ -97,6 +109,13 @@ const b2 = snap({ tier: 2, startMsgid: "d", startSeq: 4, endMsgid: "e", endSeq: 
 blockMaxPayload = Math.max(blockMaxPayload, JSON.stringify(b1).length, JSON.stringify(b2).length);
 egressBlockAppend(db, S, [{ type: "I", blockId: "blk_a", snapshot: b1 }, { type: "I", blockId: "blk_b", snapshot: b2 }], null, 1_000);
 checkBlockPlane("block turn 1");
+
+// P3-A: append-only K residual checkpoint leaves egress_block_state untouched.
+const beforeKState = db.prepare("SELECT block_id, payload FROM egress_block_state WHERE session_id = ? ORDER BY pos ASC").all(S);
+egressBlockAppend(db, S, [{ type: "K" }], JSON.stringify({ remintBindings: { h_aaaaaaaaaaaaaaaa: "h_aaaaaaaaaaaaaaaa_1" } }), 1_500);
+checkBlockPlane("residual K checkpoint");
+const afterKState = db.prepare("SELECT block_id, payload FROM egress_block_state WHERE session_id = ? ORDER BY pos ASC").all(S);
+assert.deepEqual(afterKState, beforeKState, "K checkpoint must leave egress_block_state rows and payloads untouched");
 
 // turn 2: fold b..d into one summary — the state rows of the covered
 // messages are physically deleted, the flow keeps the D and the I

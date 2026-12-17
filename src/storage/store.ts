@@ -2405,8 +2405,8 @@ export class UnifiedStore {
             // egress-on latch AND a non-envelope save (envelope imports
             // preserve the stored lineage). A live block leaving the set emits
             // a terminal reaped U (D6), not a DELETE + orphan_blocks copy.
-            if (!skipIncomingBlocks && !blocksUnchanged) {
-                if (egressOn) {
+            if (!skipIncomingBlocks && egressOn) {
+                if (!blocksUnchanged) {
                     // 2026-12-04 (#8242, owner ruling: coords computed ONCE at
                     // birth) — twin of the egress-leg carry-forward
                     // (ledgerEgressBlocks): an existing block CARRIES its
@@ -2456,16 +2456,42 @@ export class UnifiedStore {
                     }
                     const blockOps = diffBlockSet(prevBlocks, currentBlocks);
                     const liveIds: string[] = [];
+                    const blockSourceIds: string[] = [];
                     for (const r of input.refs) liveIds.push(r.rawId);
                     for (const snap of currentBlocks.values()) {
-                        for (const id of snap.effectiveMessageIds ?? []) liveIds.push(id);
+                        const activeCover = snap.expanded !== true && snap.block?.retired !== true;
+                        for (const id of snap.effectiveMessageIds ?? []) {
+                            liveIds.push(id);
+                            if (activeCover) blockSourceIds.push(id);
+                        }
                     }
-                    const kstateResidual = serializeKstateResidualFromKstateJson(s.kstateJson, liveIds);
+                    const kstateResidual = serializeKstateResidualFromKstateJson(s.kstateJson, liveIds, blockSourceIds);
                     if (blockOps.length > 0) {
                         this.egressBlockAppendOps(s.sessionId, blockOps, kstateResidual, Date.now());
                     } else if (remintBindingsChangedInResidual(this.egressBlockLastKstate(s.sessionId), kstateResidual)) {
                         // P2-5 / P0-4: persist residual-only changes during ingest/rollback
                         // via an append-only 'K' event even when block snapshots match.
+                        this.egressBlockAppendOps(s.sessionId, [{ type: "K" }], kstateResidual, Date.now());
+                    }
+                } else {
+                    // P1-D: steady-state block fast path (`blocksUnchanged === true`,
+                    // including 0-block sessions) must STILL detect and persist
+                    // residual-only identity changes (`remintBindings` /
+                    // `remintMultiBindings` / `remintProvenance`) inside the
+                    // same atomic ingest transaction.
+                    const prevBlocks = this.egressBlockView(s.sessionId);
+                    const liveIds: string[] = [];
+                    const blockSourceIds: string[] = [];
+                    for (const r of input.refs) liveIds.push(r.rawId);
+                    for (const snap of prevBlocks.values()) {
+                        const activeCover = snap.expanded !== true && snap.block?.retired !== true;
+                        for (const id of snap.effectiveMessageIds ?? []) {
+                            liveIds.push(id);
+                            if (activeCover) blockSourceIds.push(id);
+                        }
+                    }
+                    const kstateResidual = serializeKstateResidualFromKstateJson(s.kstateJson, liveIds, blockSourceIds);
+                    if (remintBindingsChangedInResidual(this.egressBlockLastKstate(s.sessionId), kstateResidual)) {
                         this.egressBlockAppendOps(s.sessionId, [{ type: "K" }], kstateResidual, Date.now());
                     }
                 }
