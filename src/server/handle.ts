@@ -3542,12 +3542,12 @@ async function handleRequest(
                     const v1Cache = session.transient?.v1ContinuationReplay;
                     const curModel = v1Model ?? googleModel;
                     const curPath = urlPath.split("?")[0];
-                    // P1-6 / P1-1: look up primarily by minted continuationToken
-                    // hash with true LRU touch on hit and full requestFp/model/
-                    // urlPath verification. Fall back to byFp ONLY for
-                    // fingerprints that have NEVER minted a response-body token
-                    // (header-only/synthetic leg 1) — never cross-talk an
-                    // evicted token onto a different same-fp entry.
+                    // P1-6 / P1-1 / P1-A: look up primarily by minted
+                    // continuationToken hash with true LRU touch on hit and
+                    // full requestFp/model/urlPath verification. Fall back to
+                    // byFp ONLY in synthetic sessions that have NEVER observed
+                    // an upstream-minted token (body or response header) —
+                    // unbounded session-wide isolation with zero 64-fp cliff.
                     const tokKey = v1ContinuationTokenKey(v1Cont.value);
                     const tokenCandidate = v1Cache?.byToken?.[tokKey];
                     if (tokenCandidate !== undefined && v1Cache) {
@@ -3556,7 +3556,7 @@ async function handleRequest(
                     const fallbackCandidate =
                         tokenCandidate === undefined &&
                         v1Cache !== undefined &&
-                        !v1Cache.tokenBearingFps?.[v1InboundFp]
+                        !v1Cache.observedMintedTokens
                             ? v1Cache.byFp?.[v1InboundFp]
                             : undefined;
                     const candidate = tokenCandidate !== undefined

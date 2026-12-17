@@ -306,7 +306,7 @@ export interface RequestOptions {
     /** P1-H / P1-5: invoked right after a loop upstream fetch returns HTTP 2xx
      *  so v1internal can promote the accepted round-2+ egress body and exact
      *  loop `coreMessages` snapshot before parsing the response stream. */
-    onLoopFetchAccepted?: (opts: { isSameRequestRetry: boolean; coreMessages: CoreMessage[] }) => void;
+    onLoopFetchAccepted?: (opts: { isSameRequestRetry: boolean; coreMessages: CoreMessage[]; responseHeaders?: Headers }) => void;
     /** P1-5 / P1-6: invoked right when the loop delivers a terminal completion
      *  carrying an upstream-minted `continuationToken`, passing the exact
      *  `coreMessages` snapshot for that round so token-keyed replay preserves
@@ -721,7 +721,7 @@ export async function* runCompressLoop(
         respResult: { response: Response; clearTimer: () => void },
         isSameRequestRetry = false,
     ): ReadableStream<Uint8Array> => {
-        requestOptions.onLoopFetchAccepted?.({ isSameRequestRetry, coreMessages: [...coreMessages] });
+        requestOptions.onLoopFetchAccepted?.({ isSameRequestRetry, coreMessages: [...coreMessages], responseHeaders: respResult.response.headers });
         let body = respResult.response.body as ReadableStream<Uint8Array>;
         if (activeClearTimer) activeClearTimer();
         activeClearTimer = respResult.clearTimer;

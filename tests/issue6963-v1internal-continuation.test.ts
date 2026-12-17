@@ -1014,3 +1014,132 @@ test("#6963 R4 P1-1: evicted continuationToken NEVER falls back to another same-
         proxy.close(); upstream.close();
     }
 });
+
+test("R5 P1-A: 70+ distinct fingerprints NEVER re-open blind byFp cross-talk, and header-only continuation tokens isolate per-request tool histories", async () => {
+    const calls: Call[] = [];
+    let phase: "mint-ev0" | "evict-same-fp" | "distinct-fps" | "unrelated-stop" | "replay-ev0" | "hdr-1" | "hdr-2" | "hdr-replay" = "mint-ev0";
+    let stepRound = 0;
+    let tokSeq = 0;
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            calls.push({ path: req.url ?? "", raw });
+            if (phase === "mint-ev0") {
+                res.writeHead(200, { "content-type": "text/event-stream" });
+                if (stepRound === 0) {
+                    stepRound = 1;
+                    res.write(sse(envelope({
+                        candidates: [{
+                            content: { role: "model", parts: [{ thought: true, text: "plan-e0", thoughtSignature: "SIG-E0" }, { functionCall: { id: "call_e0", name: "acp_status", args: {} } }] },
+                            finishReason: "STOP",
+                        }],
+                    })));
+                } else {
+                    stepRound = 0;
+                    res.write(sse(envelope({ ...gcr("e0-cut", "MAX_TOKENS"), continuationToken: "tok-65-ev0" })));
+                }
+            } else if (phase === "evict-same-fp" || phase === "distinct-fps") {
+                res.writeHead(200, { "content-type": "text/event-stream" });
+                res.write(sse(envelope({ ...gcr(`fill-${++tokSeq}`, "MAX_TOKENS"), continuationToken: `tok-65-${tokSeq}` })));
+            } else if (phase === "unrelated-stop") {
+                res.writeHead(200, { "content-type": "text/event-stream" });
+                if (stepRound === 0) {
+                    stepRound = 1;
+                    res.write(sse(envelope({
+                        candidates: [{
+                            content: { role: "model", parts: [{ thought: true, text: "plan-unrelated", thoughtSignature: "SIG-UNRELATED" }, { functionCall: { id: "call_unrel", name: "acp_status", args: {} } }] },
+                            finishReason: "STOP",
+                        }],
+                    })));
+                } else {
+                    stepRound = 0;
+                    res.write(sse(envelope(gcr("unrelated-stop-done", "STOP"))));
+                }
+            } else if (phase === "hdr-1" || phase === "hdr-2") {
+                const isFirst = phase === "hdr-1";
+                const sig = isFirst ? "SIG-HDR1" : "SIG-HDR2";
+                const callId = isFirst ? "call_hdr1" : "call_hdr2";
+                const hdrTok = isFirst ? "tok-hdr-1" : "tok-hdr-2";
+                if (stepRound === 0) {
+                    stepRound = 1;
+                    res.writeHead(200, { "content-type": "text/event-stream" });
+                    res.write(sse(envelope({
+                        candidates: [{
+                            content: { role: "model", parts: [{ thought: true, text: `plan-${sig}`, thoughtSignature: sig }, { functionCall: { id: callId, name: "acp_status", args: {} } }] },
+                            finishReason: "STOP",
+                        }],
+                    })));
+                } else {
+                    stepRound = 0;
+                    // Header-only continuation token: NO token in SSE body!
+                    res.writeHead(200, { "content-type": "text/event-stream", "x-continuation-token": hdrTok });
+                    res.write(sse(envelope(gcr(`hdr-cut-${sig}`, "MAX_TOKENS"))));
+                }
+            } else {
+                res.writeHead(200, { "content-type": "text/event-stream" });
+                res.write(sse(envelope(gcr("done", "STOP"))));
+            }
+            res.end();
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    try {
+        // Part A: 70 distinct fingerprints after evicting tok-65-ev0 must NOT let unrelated STOP cross-talk.
+        const convA = "66554433-1111-4222-8333-444455556666";
+        const bodyF = () => v1Request({ convId: convA, tools: true, contents: contents("FP-F") });
+        await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", bodyF());
+
+        phase = "evict-same-fp";
+        for (let i = 0; i < 34; i++) {
+            await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", bodyF());
+        }
+        phase = "distinct-fps";
+        for (let i = 0; i < 70; i++) {
+            await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+                v1Request({ convId: convA, tools: true, contents: contents(`FP-OTHER-${i}`) }));
+        }
+        phase = "unrelated-stop";
+        stepRound = 0;
+        await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", bodyF());
+
+        phase = "replay-ev0";
+        const replayIdx = calls.length;
+        const rReplay = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: convA, tools: true, contents: contents("FP-F"), maxOutputTokens: 8192, token: { location: "generationConfig", value: "tok-65-ev0" } }));
+        assert.equal(rReplay.status, 200);
+        assert.doesNotMatch(calls[replayIdx]!.raw, /SIG-UNRELATED/, "evicted tok-65-ev0 must NEVER cross-talk SIG-UNRELATED even after 70 distinct fingerprints");
+        assert.doesNotMatch(calls[replayIdx]!.raw, /SIG-E0/, "evicted tok-65-ev0 must miss cleanly");
+
+        // Part B: header-only continuation tokens on two same-fp tool requests isolate strictly by token.
+        const convB = "77665544-1111-4222-8333-444455556666";
+        const hdrBody = () => v1Request({ convId: convB, tools: true, contents: contents("HDR-SAME-FP") });
+        phase = "hdr-1";
+        stepRound = 0;
+        await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", hdrBody());
+        phase = "hdr-2";
+        stepRound = 0;
+        await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", hdrBody());
+
+        phase = "hdr-replay";
+        const idx1 = calls.length;
+        await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: convB, tools: true, contents: contents("HDR-SAME-FP"), maxOutputTokens: 8192, token: { location: "generationConfig", value: "tok-hdr-1" } }));
+        assert.match(calls[idx1]!.raw, /SIG-HDR1/, "header-only tok-hdr-1 must replay SIG-HDR1");
+        assert.doesNotMatch(calls[idx1]!.raw, /SIG-HDR2/, "header-only tok-hdr-1 must NOT cross-talk SIG-HDR2");
+
+        const idx2 = calls.length;
+        await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse",
+            v1Request({ convId: convB, tools: true, contents: contents("HDR-SAME-FP"), maxOutputTokens: 8192, token: { location: "generationConfig", value: "tok-hdr-2" } }));
+        assert.match(calls[idx2]!.raw, /SIG-HDR2/, "header-only tok-hdr-2 must replay SIG-HDR2");
+        assert.doesNotMatch(calls[idx2]!.raw, /SIG-HDR1/, "header-only tok-hdr-2 must NOT cross-talk SIG-HDR1");
+    } finally {
+        proxy.close(); upstream.close();
+    }
+});

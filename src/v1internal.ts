@@ -388,6 +388,37 @@ export function v1ContinuationTokenKey(token: string): string {
     return createHash("sha256").update(token).digest("hex").slice(0, 24);
 }
 
+const CONTINUATION_TOKEN_HEADER_RE = /continuation[_-]?token/i;
+
+/** P1-A: extract a minted continuation token from HTTP response headers
+ *  (e.g. `x-continuation-token`, `x-goog-continuation-token`, `continuation-token`)
+ *  when upstream delivers tokens via headers rather than SSE/JSON body fields. */
+export function extractContinuationTokenFromHeaders(
+    headers: Headers | Record<string, string | string[] | undefined> | undefined,
+): string | undefined {
+    if (!headers) return undefined;
+    if (typeof (headers as Headers).forEach === "function" && typeof (headers as Headers).get === "function") {
+        let found: string | undefined;
+        (headers as Headers).forEach((value, key) => {
+            if (found !== undefined) return;
+            if (CONTINUATION_TOKEN_HEADER_RE.test(key)) {
+                const trimmed = value.trim();
+                if (trimmed.length > 0) found = trimmed;
+            }
+        });
+        return found;
+    }
+    for (const [key, raw] of Object.entries(headers as Record<string, string | string[] | undefined>)) {
+        if (!CONTINUATION_TOKEN_HEADER_RE.test(key)) continue;
+        const val = Array.isArray(raw) ? raw[0] : raw;
+        if (typeof val === "string") {
+            const trimmed = val.trim();
+            if (trimmed.length > 0) return trimmed;
+        }
+    }
+    return undefined;
+}
+
 /** Extract a minted continuation token from an unwrapped GenerateContentResponse
  *  (or outer v1internal envelope) payload when present. */
 export function extractContinuationTokenFromResponse(obj: unknown): string | undefined {

@@ -57,7 +57,7 @@ import { diagnoseSuccessWithoutUsage, markDirty, releaseNudgeHold, rejectNudge, 
 import { adoptContentStore, ccrLoopConfig, commitRetrievalNotes, commitRetrievals, contentStoreOf, dropRetrievals } from "../store.js";
 import { emitStreamError } from "../stream-error.js";
 import { rewriteGoogleJsonResponseAsync } from "../stream-google.js";
-import { extractContinuationTokenFromResponse, v1ContinuationTokenKey, v1UnwrapStream, wrapV1Internal, wrapV1ResponseJson, wrapV1SseFrame } from "../v1internal.js";
+import { extractContinuationTokenFromHeaders, extractContinuationTokenFromResponse, v1ContinuationTokenKey, v1UnwrapStream, wrapV1Internal, wrapV1ResponseJson, wrapV1SseFrame } from "../v1internal.js";
 import { rewriteOpenaiJsonResponseAsync } from "../stream-openai.js";
 import { rewriteResponsesJsonResponseAsync } from "../stream-responses.js";
 import { observeResponsesTerminalState } from "../stream-terminal.js";
@@ -472,8 +472,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             tokenOrder: [],
             byFp: {},
             order: [],
-            tokenBearingFps: {},
-            tokenBearingOrder: [],
+            observedMintedTokens: false,
         };
     };
     const commitV1ContinuationReplayFallback = (fromLoopRebuild = false, loopCoreMessages?: CoreMessage[]): void => {
@@ -491,10 +490,11 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         const entry = buildV1ReplayEntry(candidateBody, activeV1CoreMessages);
         const cache = ensureV1Cache();
         if (!entry || !cache) return;
+        // P1-A: once this session has observed ANY explicit upstream-minted
+        // continuationToken (body or header), never populate blind byFp entries
+        // that an evicted token could cross-talk onto.
+        if (cache.observedMintedTokens) return;
         const fp = s.v1InboundFingerprint;
-        // P1-1: once a fingerprint has minted explicit response-body tokens,
-        // never populate a blind byFp fallback that an evicted token could hit.
-        if (cache.tokenBearingFps[fp]) return;
         cache.byFp[fp] = entry;
         cache.order = [...cache.order.filter((k) => k !== fp), fp];
         while (cache.order.length > 4) {
@@ -517,19 +517,13 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             const oldest = cache.tokenOrder.shift();
             if (oldest !== undefined) delete cache.byToken[oldest];
         }
-        // P1-1: mark this fingerprint as token-bearing and remove any blind
-        // byFp fallback entry so an evicted token misses cleanly instead of
-        // replaying a different request's tools/signatures.
-        const fp = entry.requestFp;
-        cache.tokenBearingFps[fp] = true;
-        cache.tokenBearingOrder = [...cache.tokenBearingOrder.filter((k) => k !== fp), fp];
-        while (cache.tokenBearingOrder.length > 64) {
-            const oldestFp = cache.tokenBearingOrder.shift();
-            if (oldestFp !== undefined) delete cache.tokenBearingFps[oldestFp];
-        }
-        if (cache.byFp[fp] !== undefined) {
-            delete cache.byFp[fp];
-            cache.order = cache.order.filter((k) => k !== fp);
+        // P1-A: permanently latch session-wide token ownership mode and purge
+        // any pre-existing blind byFp fallback entries so an evicted token
+        // ALWAYS misses cleanly regardless of how many fingerprints follow.
+        if (!cache.observedMintedTokens) {
+            cache.observedMintedTokens = true;
+            cache.byFp = {};
+            cache.order = [];
         }
     };
     const v1Wrap = (b: string | Buffer): string | Buffer => {
@@ -2629,6 +2623,8 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // loop, or via `v1UnwrapStream` / JSON parse on non-loop branches.
     if (v1Active && prepared !== null) {
         commitV1ContinuationReplayFallback();
+        const headerMinted = extractContinuationTokenFromHeaders(upstream.headers);
+        if (headerMinted !== undefined) commitV1ContinuationReplayForToken(headerMinted);
         installV1ResponseFramer(res);
         if (responseBody) {
             responseBody = v1UnwrapStream(
@@ -2959,7 +2955,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 // single adoption point or parseStream sees no candidates, and commit
                 // the rebuilt round-2+ inner on HTTP 2xx so any continuationToken
                 // minted by that round replays against the exact round-2+ body.
-                { url: upstreamUrl, headers: reqHeaders, model: throttleModel, wireTransform, onLoopFetchAccepted: v1Active ? ({ isSameRequestRetry, coreMessages }) => { if (!isSameRequestRetry) commitV1ContinuationReplayFallback(true, coreMessages); } : undefined, onMintedContinuationToken: v1Active ? ({ token, coreMessages }) => { commitV1ContinuationReplayForToken(token, coreMessages); } : undefined, resign: applyResign, egress: (b) => runEgress(b, "loop", reqHeaders), responseStreamTransform: v1Active ? v1UnwrapStream : undefined },
+                { url: upstreamUrl, headers: reqHeaders, model: throttleModel, wireTransform, onLoopFetchAccepted: v1Active ? ({ isSameRequestRetry, coreMessages, responseHeaders }) => { if (!isSameRequestRetry) commitV1ContinuationReplayFallback(true, coreMessages); const headerMinted = extractContinuationTokenFromHeaders(responseHeaders); if (headerMinted !== undefined) commitV1ContinuationReplayForToken(headerMinted, coreMessages); } : undefined, onMintedContinuationToken: v1Active ? ({ token, coreMessages }) => { commitV1ContinuationReplayForToken(token, coreMessages); } : undefined, resign: applyResign, egress: (b) => runEgress(b, "loop", reqHeaders), responseStreamTransform: v1Active ? v1UnwrapStream : undefined },
                 adapter,
                 systemPrompt,
                 clientAbort.signal,

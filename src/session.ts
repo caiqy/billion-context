@@ -46,12 +46,13 @@ interface V1ContinuationReplayCache {
     tokenOrder: string[];
     byFp: Record<string, V1ContinuationReplayEntry>;
     order: string[];
-    /** P1-1: fingerprints that have ever minted an explicit response-body
-     *  continuationToken. Once marked, a token miss in `byToken` (e.g. after
-     *  eviction) MUST NOT fall back to `byFp` and cross-talk onto a newer
-     *  same-fingerprint request's tools/signatures. */
-    tokenBearingFps: Record<string, true>;
-    tokenBearingOrder: string[];
+    /** P1-A: session-wide monotonic flag set once upstream mints ANY explicit
+     *  continuationToken (in SSE/JSON body OR HTTP response headers). Never
+     *  evicted regardless of fingerprint count: once true, a `byToken` miss
+     *  MUST fall through to the clean pipeline instead of consulting `byFp`,
+     *  preventing evicted tokens from ever cross-talking onto another request's
+     *  tools/signatures even after 65+ distinct fingerprints. */
+    observedMintedTokens: boolean;
 }
 
 export type BlockView = { text: string; count: number };
