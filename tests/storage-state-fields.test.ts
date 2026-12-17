@@ -26,6 +26,7 @@ test("#4192: sweptOrphanCallIds / pendingOrphanSweepMinRef survive the unified r
             sweptOrphanCallIds: ["m00042", "m00043"],
             pendingOrphanSweepMinRef: 42,
             remintBindings: { h_0123456789abcdef: "h_0123456789abcdef_1" },
+            remintProvenance: { h_0123456789abcdef: "v:h_0123456789abcdef_1" },
         };
         const legacy = {
             id: "sf-1",
@@ -56,6 +57,10 @@ test("#4192: sweptOrphanCallIds / pendingOrphanSweepMinRef survive the unified r
             (view.state as Record<string, unknown>).remintBindings,
             { h_0123456789abcdef: "h_0123456789abcdef_1" },
         );
+        assert.deepEqual(
+            (view.state as Record<string, unknown>).remintProvenance,
+            { h_0123456789abcdef: "v:h_0123456789abcdef_1" },
+        );
         store.close();
     } finally {
         rmSync(dir, { recursive: true, force: true });
@@ -77,5 +82,6 @@ test("mechanism: every field of a fresh state is covered by the derived list (no
     const probe = createInitialState();
     probe.timestampsHighWaterRefSeq = 0;
     probe.remintBindings = {};
+    probe.remintProvenance = {};
     assert.deepEqual([...COMPRESSION_STATE_FIELDS], Object.keys(mergeState(probe)));
 });

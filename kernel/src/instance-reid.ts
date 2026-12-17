@@ -77,6 +77,24 @@ function reasoningCompanionWillBePruned(
 export interface RemintResult {
   messages: CoreMessage[];
   bindings: Record<string, string> | undefined;
+  provenance?: Record<string, string> | undefined;
+}
+
+function isProvenanceVerified(
+  prov: Record<string, string> | undefined,
+  rawBase: string,
+  targetBase: string,
+): boolean {
+  return prov?.[rawBase] === `v:${targetBase}`;
+}
+
+function isProvenanceAttested(
+  prov: Record<string, string> | undefined,
+  rawBase: string,
+  targetBase: string,
+): boolean {
+  const entry = prov?.[rawBase];
+  return entry === `v:${targetBase}` || entry === `a:${targetBase}`;
 }
 
 function bindingSlotOrder(base: string, root: string): number {
@@ -419,6 +437,7 @@ function collectHistoricalEchoIndices(
     for (const pt of chain) totalIndicesInChain += pt.indices.length;
 
     let minLaterRefAfterChain: number | null = null;
+    let minPriorLaterRefAfterChain: number | null = null;
     if (maxRef !== null) {
       for (let a = refAnchorIndices.length - 1; a >= 0; a--) {
         const j = refAnchorIndices[a]!;
@@ -427,6 +446,17 @@ function collectHistoricalEchoIndices(
         if (rj > maxRef) {
           if (minLaterRefAfterChain === null || rj < minLaterRefAfterChain) {
             minLaterRefAfterChain = rj;
+          }
+          // P0-B: for destructive double-mint self-healing, the trailing anchor
+          // MUST have already existed in `state.lastPassIds` (`prior`) at this
+          // position — a brand-new occurrence of a common old phrase (`done`,
+          // `ok`, `before`) appended in THIS turn cannot prove historical
+          // double-minting.
+          if (
+            prior.has(messages[j]!.id) &&
+            (minPriorLaterRefAfterChain === null || rj < minPriorLaterRefAfterChain)
+          ) {
+            minPriorLaterRefAfterChain = rj;
           }
         }
       }
@@ -476,6 +506,7 @@ function collectHistoricalEchoIndices(
     //    strictly before `pt.startIdx` with `rj < br` (including a truncated
     //    post-opening anchor `r0 > 1` at index 0) protects `pt`.
     const protectedSelfHealPoints = new Set<number>();
+    const prevProvenance = state.remintProvenance;
     if (prevBindings) {
       let anchorPtr = 0;
       let minExternalPreRef: number | null = null;
@@ -497,12 +528,20 @@ function collectHistoricalEchoIndices(
         }
         const bound = prevBindings[pt.base];
         if (typeof bound !== "string" || bound === pt.base) continue;
+        // P0-B: a binding already proven clean at birth (minted by Pass B or
+        // observed clean on a warm pass) can NEVER be retroactively revoked as
+        // legacy double-minting pollution on a later turn when a common phrase
+        // like `"done"` or `"before"` recurs.
+        if (isProvenanceVerified(prevProvenance, pt.base, bound)) {
+          protectedSelfHealPoints.add(c);
+          continue;
+        }
         const br = refSeqByBase.get(bound) ?? null;
         if (br === null) continue;
         const hasDoubleMintTimelineProof =
           maxRef !== null &&
-          minLaterRefAfterChain !== null &&
-          minLaterRefAfterChain < br;
+          minPriorLaterRefAfterChain !== null &&
+          minPriorLaterRefAfterChain < br;
         if (!hasDoubleMintTimelineProof) {
           protectedSelfHealPoints.add(c);
           continue;
@@ -710,16 +749,17 @@ export function remintCoveredLiveIdsWithBindings(
     }
   }
   const prevBindings = state.remintBindings;
+  const prevProvenance = state.remintProvenance;
   const prevSig = prevBindings ? bindingsSignature(prevBindings) : "";
   const hasAnyPrevBinding = prevSig.length > 0;
   if (coveredBases.size === 0 && inactiveBases.size === 0 && !hasAnyPrevBinding) {
-    return { messages, bindings: undefined };
+    return { messages, bindings: undefined, provenance: undefined };
   }
 
   // Idempotency guard (P1-A): if the caller fed an already-resolved view from
   // this exact binding snapshot back into processTurn, return it verbatim.
   if (hasAnyPrevBinding && RESOLVED_ARRAY_SIG.get(messages) === prevSig) {
-    return { messages, bindings: prevBindings };
+    return { messages, bindings: prevBindings, provenance: prevProvenance };
   }
 
   const hasPriorPass = state.lastPassIds !== undefined;
@@ -728,7 +768,7 @@ export function remintCoveredLiveIdsWithBindings(
     coveredBases.size > 0 &&
     Object.keys(state.messageRefs.byRaw).length > 0;
   if (!hasPriorPass && !hasAnyPrevBinding && !hasColdLedgerRefs) {
-    return { messages, bindings: undefined };
+    return { messages, bindings: undefined, provenance: undefined };
   }
   const prior = new Set(state.lastPassIds ?? []);
   const priorCounts = new Map<string, number>();
@@ -899,6 +939,7 @@ export function remintCoveredLiveIdsWithBindings(
 
   const next = [...messages];
   const nextBindings: Record<string, string> = {};
+  const nextProvenance: Record<string, string> = {};
   const revokedRawBases = new Set<string>();
   const touchedIndices = new Set<number>();
   let changed = false;
@@ -1003,6 +1044,10 @@ export function remintCoveredLiveIdsWithBindings(
         }
         for (const [rb, tb] of prevGroupBindings) {
           if (nextBindings[rb] === undefined) nextBindings[rb] = tb;
+          nextProvenance[rb] =
+            hasPriorPass || isProvenanceVerified(prevProvenance, rb, tb)
+              ? `v:${tb}`
+              : `a:${tb}`;
         }
       } else {
         let alignedTargetByRawBase: Map<string, string> | null = null;
@@ -1109,6 +1154,14 @@ export function remintCoveredLiveIdsWithBindings(
             touchedIndices.add(idx);
           }
           nextBindings[rawBase] = targetBase;
+          // Promote to verified-clean ONLY when this pass actually ran with
+          // `hasPriorPass` (or it was already verified-clean); a cold-reload
+          // pass (`!hasPriorPass`) keeps `"a:"` so legacy polluted bindings
+          // remain eligible for self-healing once `lastPassIds` arrives.
+          nextProvenance[rawBase] =
+            hasPriorPass || isProvenanceVerified(prevProvenance, rawBase, targetBase)
+              ? `v:${targetBase}`
+              : `a:${targetBase}`;
           changed = true;
         }
       }
@@ -1206,53 +1259,78 @@ export function remintCoveredLiveIdsWithBindings(
       }
       if (nextBindings[rawBase] === undefined) {
         nextBindings[rawBase] = mintedBase;
+        nextProvenance[rawBase] = `v:${mintedBase}`;
       }
       k++;
       changed = true;
     }
   }
 
-  // P0-1: preserve established bindings whose root was temporarily absent from
-  // a short/partial request (e.g. a 2-message `agent` / `custom_agent` turn
-  // interleaved between full history replays). Distinguish "temporarily
-  // unobserved this pass" from "explicitly self-healed/revoked" or "dead":
-  // carry forward absent bindings while their target remains live in
-  // `messageRefs.byRaw` OR their rawBase is still covered by a non-expanded,
-  // non-retired block.
+  // P0-A / P2-B: preserve established bindings whose specific `rawBase` slot
+  // was absent from a short/partial request (e.g. a 2-message `agent` /
+  // `custom_agent` turn interleaved between full history replays, or a partial
+  // chain `[A, X]` under `{ A: A_1, A_1: A_2 }`).
+  // Require strict liveness OR attested dormant provenance:
+  // - Live: `targetBase` currently holds a live ref in `messageRefs.byRaw`.
+  // - Dormant: `rawBase -> targetBase` carries attested provenance (`"v:"` or
+  //   `"a:"`) AND `rawBase` is still covered by a non-expanded, non-retired
+  //   block (survives back-to-back short turns after cold SQLite reload).
+  // Dead unattested bindings (no live ref AND no provenance) are pruned
+  // cleanly in both active and inactive block states.
   if (prevBindings) {
     let liveRefBases: Set<string> | null = null;
     let nonRetiredBlockBases: Set<string> | null = null;
+    const usedNextTargets = new Set<string>(Object.values(nextBindings));
     for (const [rawBase, targetBase] of Object.entries(prevBindings)) {
       if (typeof targetBase !== "string" || targetBase.length === 0 || targetBase === rawBase) {
         continue;
       }
       if (nextBindings[rawBase] !== undefined) continue;
       if (revokedRawBases.has(rawBase)) continue;
-      const root = clusterRoot(rawBase);
-      if (root !== null && groups.has(root)) continue;
+      if (presentBases.has(rawBase)) continue;
+      if (usedNextTargets.has(targetBase)) continue;
       if (liveRefBases === null) {
         liveRefBases = new Set<string>();
         for (const id of Object.keys(state.messageRefs.byRaw)) {
           liveRefBases.add(baseIdOf(id));
         }
       }
-      if (nonRetiredBlockBases === null) {
-        nonRetiredBlockBases = new Set<string>();
-        for (const block of state.blocks) {
-          if (block.expanded === true || block.retired === true) continue;
-          for (const id of block.effectiveMessageIds) {
-            nonRetiredBlockBases.add(baseIdOf(id));
+      const hasLiveRef = liveRefBases.has(targetBase);
+      let keep = hasLiveRef;
+      if (!keep && isProvenanceAttested(prevProvenance, rawBase, targetBase)) {
+        if (nonRetiredBlockBases === null) {
+          nonRetiredBlockBases = new Set<string>();
+          for (const block of state.blocks) {
+            if (block.expanded === true || block.retired === true) continue;
+            for (const id of block.effectiveMessageIds) {
+              nonRetiredBlockBases.add(baseIdOf(id));
+            }
           }
         }
+        keep = nonRetiredBlockBases.has(rawBase);
       }
-      if (liveRefBases.has(targetBase) || nonRetiredBlockBases.has(rawBase)) {
+      if (keep) {
         nextBindings[rawBase] = targetBase;
+        usedNextTargets.add(targetBase);
+        // Never promote an unobserved absent binding to verified-clean; carry
+        // `"v:"` only if already verified, else `"a:"` (attested dormant).
+        nextProvenance[rawBase] = isProvenanceVerified(
+          prevProvenance,
+          rawBase,
+          targetBase,
+        )
+          ? `v:${targetBase}`
+          : `a:${targetBase}`;
       }
     }
   }
 
   const bindings =
     Object.keys(nextBindings).length > 0 ? nextBindings : undefined;
+  const provenance =
+    bindings !== undefined && Object.keys(nextProvenance).length > 0
+      ? nextProvenance
+      : undefined;
   const outMessages = changed ? next : messages;
   if (changed && bindings) {
     markResolvedProjection(outMessages, bindings, touchedIndices);
@@ -1260,6 +1338,7 @@ export function remintCoveredLiveIdsWithBindings(
   return {
     messages: outMessages,
     bindings,
+    provenance,
   };
 }
 

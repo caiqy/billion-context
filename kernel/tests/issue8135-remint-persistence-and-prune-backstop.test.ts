@@ -1890,4 +1890,116 @@ describe("issue #8135: remint persistence across turns & prune signed-lead backs
       "prior-held first occurrence stays bare while second occurrence mints cleanly as A_1/A_1#p1",
     );
   });
+
+  it("R5 P0-B: repeated old reply ('done' / 'before') never retroactively revokes verified bindings on Turn 2/3", () => {
+    const core = createCore();
+    const cfg = defaultConfig(100_000);
+    const ids = [1, 2, 3, 4].map((n) => `h_000000000020000${n}`);
+    const oldDone = "h_0000000000200006";
+    const oldBefore = "h_0000000000200007";
+    const newQ = "h_0000000000200008";
+    const newCont = "h_0000000000200009";
+
+    const state = createInitialState();
+    state.blocks.push(activeBlock("b1", ids));
+    state.messageRefs.byRaw[USER0] = "m00001";
+    state.messageRefs.byRef["m00001"] = USER0;
+    ids.forEach((id, i) => {
+      const ref = `m${String(i + 2).padStart(5, "0")}`;
+      state.messageRefs.byRaw[id] = ref;
+      state.messageRefs.byRef[ref] = id;
+    });
+    state.messageRefs.byRaw[oldDone] = "m00006";
+    state.messageRefs.byRef["m00006"] = oldDone;
+    state.messageRefs.byRaw[oldBefore] = "m00007";
+    state.messageRefs.byRef["m00007"] = oldBefore;
+    state.lastPassIds = [USER0, oldDone, oldBefore];
+
+    // Turn 1: re-execute original -> ack -> repeat -> ok -> go -> mints m00008..m00011.
+    const t1Msgs: CoreMessage[] = [
+      user(USER0, "original"),
+      { id: ids[0]!, role: "assistant", contentType: "text", text: "ack" },
+      user(ids[1]!, "repeat"),
+      { id: ids[2]!, role: "assistant", contentType: "text", text: "ok" },
+      user(ids[3]!, "go"),
+    ];
+    const t1 = core.processTurn({ messages: t1Msgs, state, config: cfg, tokenCount: 500 });
+    assert.equal(Object.keys(t1.state.remintBindings ?? {}).length, 4, "Turn 1 mints 4 bindings");
+    for (const id of ids) {
+      assert.equal(t1.state.remintProvenance?.[id], `v:${id}_1`, "Turn 1 stamps verified provenance");
+    }
+
+    // Turn 2: model repeats old 'done' (m00006, 5 < 6 < 8..11) + new question.
+    const t2Msgs: CoreMessage[] = [
+      ...t1Msgs,
+      { id: oldDone, role: "assistant", contentType: "text", text: "done" },
+      user(newQ, "new question"),
+    ];
+    const t2 = core.processTurn({ messages: t2Msgs, state: t1.state, config: cfg, tokenCount: 700 });
+    assert.equal(Object.keys(t2.state.remintBindings ?? {}).length, 4, "Turn 2 repeated 'done' must keep all 4 bindings");
+    for (const id of ids) {
+      assert.ok(t2.messages.some((m) => m.id === `${id}_1`), `Turn 2 must keep ${id}_1 visible`);
+    }
+
+    // Turn 3: 'done' is now in lastPassIds too, AND old 'before' (m00007) also repeats!
+    const t3Msgs: CoreMessage[] = [
+      ...t2Msgs,
+      user(oldBefore, "before"),
+      { id: newCont, role: "assistant", contentType: "text", text: "continue" },
+    ];
+    const t3 = core.processTurn({ messages: t3Msgs, state: t2.state, config: cfg, tokenCount: 900 });
+    assert.equal(Object.keys(t3.state.remintBindings ?? {}).length, 4, "Turn 3 must keep all 4 verified bindings");
+    for (const id of ids) {
+      assert.ok(t3.messages.some((m) => m.id === `${id}_1`), `Turn 3 must keep ${id}_1 visible`);
+    }
+  });
+
+  it("R5 P2-B: preserves absent slots of the same root while pruning dead unattested bindings in active & inactive states", () => {
+    // 1. Same-root partial presence: { A: A_1, A_1: A_2 } with live refs (only A covered);
+    //    [A, X] must keep both A -> A_1 and absent slot A_1 -> A_2.
+    const sChain = createInitialState();
+    sChain.blocks.push(activeBlock("b1", [HASH_A]));
+    sChain.remintBindings = { [HASH_A]: `${HASH_A}_1`, [`${HASH_A}_1`]: `${HASH_A}_2` };
+    sChain.messageRefs.byRaw[`${HASH_A}_1`] = "m00010";
+    sChain.messageRefs.byRef["m00010"] = `${HASH_A}_1`;
+    sChain.messageRefs.byRaw[`${HASH_A}_2`] = "m00011";
+    sChain.messageRefs.byRef["m00011"] = `${HASH_A}_2`;
+    sChain.lastPassIds = [HASH_B];
+    const rPartial = remintCoveredLiveIdsWithBindings([user(HASH_A, "a"), user(HASH_B, "x")], sChain);
+    assert.deepEqual(
+      rPartial.bindings,
+      { [HASH_A]: `${HASH_A}_1`, [`${HASH_A}_1`]: `${HASH_A}_2` },
+      "absent slot A_1 -> A_2 must survive when sibling A appears in [A, X]",
+    );
+    // When both A and A_1 are covered (headCovered collapse), alignedTargetByRawBase maps A -> A_2
+    // and does NOT keep a duplicate A_1 -> A_2 entry colliding on target A_2.
+    const sCollapse = createInitialState();
+    sCollapse.blocks.push(activeBlock("b1", [HASH_A, `${HASH_A}_1`]));
+    sCollapse.remintBindings = { [HASH_A]: `${HASH_A}_1`, [`${HASH_A}_1`]: `${HASH_A}_2` };
+    sCollapse.messageRefs.byRaw[`${HASH_A}_2`] = "m00011";
+    sCollapse.messageRefs.byRef["m00011"] = `${HASH_A}_2`;
+    sCollapse.lastPassIds = [HASH_B];
+    const rCollapse = remintCoveredLiveIdsWithBindings([user(HASH_A, "a"), user(HASH_B, "x")], sCollapse);
+    assert.deepEqual(
+      rCollapse.bindings,
+      { [HASH_A]: `${HASH_A}_2` },
+      "head-covered collapse must map A -> A_2 cleanly without keeping duplicate target A_1 -> A_2",
+    );
+
+    // 2. Dead unattested binding (no live ref, no provenance) must be dropped on [X, Y] for BOTH active & inactive blocks.
+    for (const active of [true, false]) {
+      const sDead = createInitialState();
+      const blk = activeBlock("b1", [HASH_A]);
+      blk.active = active;
+      sDead.blocks.push(blk);
+      sDead.remintBindings = { [HASH_A]: `${HASH_A}_1` };
+      sDead.lastPassIds = [HASH_B, HASH_C];
+      const rDead = remintCoveredLiveIdsWithBindings([user(HASH_B, "x"), user(HASH_C, "y")], sDead);
+      assert.equal(
+        rDead.bindings,
+        undefined,
+        `dead unattested binding A->A_1 must be pruned on [X, Y] when active=${active}`,
+      );
+    }
+  });
 });

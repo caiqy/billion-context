@@ -1144,6 +1144,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
     const result = runPipeline(nodes, initial, ctx);
     const passIds = result.effects.postRemintIds ?? inboundIds;
     const remintBindings = result.effects.remintBindings;
+    const remintProvenance = result.effects.remintProvenance;
     // #2362: lift dead-ref tombstones whose messages came back into the resent
     // view (tombstone-with-clear — types.CompressionState.deadRefs).
     let deadRefs = result.state.deadRefs;
@@ -1158,11 +1159,13 @@ export function createCore(ports: Ports = {}): CompressionCore {
     }
     const baseState = { ...result.state };
     delete baseState.remintBindings;
+    delete baseState.remintProvenance;
     const state = {
       ...baseState,
       lastPassIds: passIds,
       deadRefs,
       ...(remintBindings !== undefined ? { remintBindings } : {}),
+      ...(remintProvenance !== undefined ? { remintProvenance } : {}),
     };
     const ccrEffect = result.effects.ccr as CcrEffect | undefined;
     // #6928: the #4521 armed-but-silent refresh line ("[ACP status: …]",
@@ -1442,6 +1445,9 @@ const reconcileLiveIdsNode: PipelineNode = {
         reconcileRan: true,
         ...(reminted.bindings !== undefined
           ? { remintBindings: reminted.bindings }
+          : {}),
+        ...(reminted.provenance !== undefined
+          ? { remintProvenance: reminted.provenance }
           : {}),
       },
     };
@@ -1733,6 +1739,7 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
       ? {
           ...io.state,
           remintBindings: io.effects.remintBindings,
+          remintProvenance: io.effects.remintProvenance,
         }
       : io.state;
     const applyView = io.effects.applyView
@@ -3110,6 +3117,9 @@ function cloneState(state: CompressionState): CompressionState {
         : {}),
     ...(state.remintBindings !== undefined
         ? { remintBindings: { ...state.remintBindings } }
+        : {}),
+    ...(state.remintProvenance !== undefined
+        ? { remintProvenance: { ...state.remintProvenance } }
         : {}),
   };
 }

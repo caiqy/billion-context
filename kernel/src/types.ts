@@ -454,6 +454,15 @@ export interface CompressionState {
    *  without ref churn or Turn N+1 prune collisions. Conditionally present
    *  only when a turn actually remints an id. */
   remintBindings?: Record<string, string>;
+  /** P0-A / P0-B / P2-B: per-source provenance for `remintBindings`.
+   *  - `"v:<targetBase>"`: binding was cleanly minted by Pass B or verified
+   *    clean on a warm pass without double-mint evidence — immune to
+   *    retroactive self-heal revocation when a common phrase like `"done"`
+   *    recurs later, and eligible for dormant persistence across partial views.
+   *  - `"a:<targetBase>"`: target was attested live in `messageRefs` (dormant-
+   *    eligible across partial views / SQLite reloads), not yet verified clean
+   *    on a warm full pass (legacy polluted bindings remain self-healable). */
+  remintProvenance?: Record<string, string>;
   nextBlockId: number;
   nextRunId: number;
 }

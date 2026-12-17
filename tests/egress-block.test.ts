@@ -39,7 +39,7 @@ import {
 import { egressAppendTurn, egressStateView, egressStateAt, egressRowHighWater, egressMessageHighWater, EgressConcurrentWriteError } from "../src/storage/egress-state.ts";
 import { egressAppendFoldTurn } from "../src/storage/egress-fold.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
-import { createInitialState, type CompressionBlock } from "acp-kernel";
+import { createCore, createInitialState, defaultConfig, type CompressionBlock } from "acp-kernel";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-block-hermetic-"));
@@ -607,5 +607,161 @@ test("P0-4 / P0-B / P2-2: atomic versioned K residual events preserve stale-base
         } finally {
             legacyDb.close();
         }
+    } finally { close(H); }
+});
+
+test("R5 P0-A: FULL(394) -> SHORT(2-msg) -> SQLite reload -> FULL preserves all 394 dormant bindings while rejecting unattested dead bindings", () => {
+    const H = open();
+    try {
+        const S = "sess-r5-p0a-394-short-reload";
+        const store: EgressOpLogStore = {
+            egressStateView: (sid) => egressStateView(H.db, sid),
+            egressStateViewAt: (sid, x) => egressStateAt(H.db, sid, x),
+            egressStateMaxSeq: (sid) => egressRowHighWater(H.db, sid),
+            egressStateMaxRid: (sid) => egressMessageHighWater(H.db, sid),
+            egressAppendTurn: (sid, ops, baseSeq, nowMs) => egressAppendTurn(H.db, sid, ops, nowMs, { baseSeq }),
+            egressAppendFold: (sid, ops, baseSeq, nowMs, block) => egressAppendFoldTurn(H.db, sid, ops, nowMs, { baseSeq }, block),
+            egressFlowWalkBack: () => null,
+            egressStateTruncateAfter: () => 0,
+            egressBlockView: (sid) => egressBlockView(H.db, sid),
+            egressBlockLastKstate: (sid) => egressBlockLastKstate(H.db, sid),
+            egressBlockAppendOps: (sid, ops, kstateJson, nowMs) => egressBlockAppend(H.db, sid, ops, kstateJson, nowMs),
+        };
+        const N = 394;
+        const baseIds = Array.from({ length: N }, (_, i) => `h_${i.toString(16).padStart(16, "0")}`);
+        const stateFull = createInitialState();
+        stateFull.blocks.push({
+            blockId: "b1",
+            tier: 1,
+            summary: "folded history",
+            directMessageIds: [...baseIds],
+            directBlockIds: [],
+            effectiveMessageIds: [...baseIds],
+            compressedTokens: 10_000,
+            createdAt: 1_000,
+            runId: "r1",
+            active: true,
+            survivedCount: 0,
+        });
+        stateFull.remintBindings = {};
+        stateFull.remintProvenance = {};
+        for (let i = 0; i < N; i++) {
+            const raw = baseIds[i]!;
+            const target = `${raw}_1`;
+            const ref = `m${String(i + 500).padStart(5, "0")}`;
+            stateFull.remintBindings[raw] = target;
+            stateFull.remintProvenance[raw] = `v:${target}`;
+            stateFull.messageRefs.byRaw[target] = ref;
+            stateFull.messageRefs.byRef[ref] = target;
+        }
+        const blockContents = new Map([["b1", { one: null, full: { text: "folded history", count: N } }]]);
+
+        // 1. FULL turn writes all 394 reminted messages + block b1 + verified provenance into SQLite.
+        recordEgressTurn({
+            store,
+            sessionId: S,
+            prev: [],
+            conversation: baseIds.map((id, i) => ({
+                id: `${id}_1`,
+                role: i % 2 === 0 ? "user" as const : "assistant" as const,
+                contentType: "text" as const,
+                text: `msg-${i}`,
+            })),
+            systemText: undefined,
+            blockLedger: { state: stateFull, blockContents },
+            baseSeq: 0,
+            nowMs: 1_000,
+        });
+
+        // 2. SHORT 2-message turn replaces egress_state live view with ONLY 2 short messages;
+        //    stateFull still carries all 394 dormant bindings + provenance.
+        const wmFull = egressRowHighWater(H.db, S);
+        recordEgressTurn({
+            store,
+            sessionId: S,
+            prev: egressStateView(H.db, S),
+            conversation: [
+                { id: "h_ffffffffffffff01", role: "user", contentType: "text", text: "short prompt" },
+                { id: "h_ffffffffffffff02", role: "assistant", contentType: "text", text: "short reply" },
+            ],
+            systemText: undefined,
+            blockLedger: { state: stateFull, blockContents },
+            baseSeq: wmFull,
+            nowMs: 2_000,
+        });
+
+        // 3. Cold SQLite reload right after SHORT: overlay MUST preserve all 394 dormant bindings!
+        const maxBlockSeq = (H.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
+        const viewAfterShort = egressStateView(H.db, S);
+        assert.equal(viewAfterShort.length, 2, "egress_state holds only the 2 short-turn rows");
+        const overlay = rebuildEgressKstateOverlay(
+            egressBlockReplay(H.db, S, maxBlockSeq),
+            viewAfterShort,
+        );
+        const restoredBindings = overlay["remintBindings"] as Record<string, string> | undefined;
+        const restoredProv = overlay["remintProvenance"] as Record<string, string> | undefined;
+        assert.equal(Object.keys(restoredBindings ?? {}).length, N, "all 394 dormant bindings must survive SHORT -> SQLite reload");
+        assert.equal(Object.keys(restoredProv ?? {}).length, N, "all 394 provenance entries must survive SHORT -> SQLite reload");
+
+        // 3b. Run real kernel processTurn on the cold-reloaded state (with lastPassIds === undefined):
+        //     first with a 2nd SHORT turn -> re-persist -> reload -> FULL replay -> ALL 394 survive on wire!
+        const core = createCore();
+        const cfg = defaultConfig(200_000);
+        const coldState = Object.assign(createInitialState(), overlay);
+        const shortTurn2 = core.processTurn({
+            messages: [
+                { id: "h_ffffffffffffff03", role: "user", contentType: "text", text: "short prompt 2" },
+                { id: "h_ffffffffffffff04", role: "assistant", contentType: "text", text: "short reply 2" },
+            ],
+            state: coldState,
+            config: cfg,
+            tokenCount: 100,
+        });
+        assert.equal(Object.keys(shortTurn2.state.remintBindings ?? {}).length, N, "back-to-back short turn after reload must retain all 394 dormant bindings");
+        const wmShort1 = (H.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ?").get(S) as { m: number }).m;
+        recordEgressTurn({
+            store,
+            sessionId: S,
+            prev: egressStateView(H.db, S),
+            conversation: shortTurn2.messages,
+            systemText: undefined,
+            blockLedger: { state: shortTurn2.state, blockContents },
+            baseSeq: wmShort1,
+            nowMs: 2_500,
+        });
+        const maxBlockSeq2 = (H.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
+        const overlay2 = rebuildEgressKstateOverlay(
+            egressBlockReplay(H.db, S, maxBlockSeq2),
+            egressStateView(H.db, S),
+        );
+        const coldState2 = Object.assign(createInitialState(), overlay2);
+        const fullReplay = core.processTurn({
+            messages: baseIds.map((id, i) => ({
+                id,
+                role: i % 2 === 0 ? "user" as const : "assistant" as const,
+                contentType: "text" as const,
+                text: `msg-${i}`,
+            })),
+            state: coldState2,
+            config: cfg,
+            tokenCount: 20_000,
+        });
+        const visibleIds = new Set(fullReplay.messages.map((m) => m.id));
+        const survivingCount = baseIds.filter((id) => visibleIds.has(`${id}_1`)).length;
+        assert.equal(survivingCount, N, "all 394 reminted messages must be visible on FULL replay after SHORT -> reload -> SHORT -> reload");
+
+        // 4. Negative control: unattested dead binding (no provenance, target absent from view) must NOT be resurrected!
+        const replayWithUnattested = {
+            blocks: egressBlockReplay(H.db, S, maxBlockSeq).blocks,
+            kstate: JSON.stringify({
+                remintBindings: { [baseIds[0]!]: `${baseIds[0]!}_1` },
+            }),
+        };
+        const unattestedOverlay = rebuildEgressKstateOverlay(replayWithUnattested, viewAfterShort);
+        assert.equal(
+            unattestedOverlay["remintBindings"],
+            undefined,
+            "absent binding without attested provenance must NOT be resurrected on cold reload",
+        );
     } finally { close(H); }
 });

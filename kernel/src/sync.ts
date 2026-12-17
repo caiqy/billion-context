@@ -149,6 +149,9 @@ export function syncBlocks(
     ...(state.remintBindings !== undefined
         ? { remintBindings: { ...state.remintBindings } }
         : {}),
+    ...(state.remintProvenance !== undefined
+        ? { remintProvenance: { ...state.remintProvenance } }
+        : {}),
     // #4313: first-sight time stamps must survive the sync clone — dropping
     // them here would re-mint every stamped message a fresh wall-clock value
     // on the very next turn (timestamp drift = receipt range churn, and the

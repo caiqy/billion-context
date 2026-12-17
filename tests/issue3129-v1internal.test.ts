@@ -11,7 +11,7 @@ process.env.NODE_ENV = "test";
 // tests/egress-identity-required.test.ts).
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
-import { createCore, defaultConfig, defaultPrompts } from "acp-kernel";
+import { createCore, defaultConfig, defaultPrompts, sanitizePackSurface } from "acp-kernel";
 import { prepareGoogle } from "../src/server/prepare-google.ts";
 import { googleToCore, type GoogleRequestBody } from "acp-kernel/wire";
 import { getSession } from "../src/session.ts";
@@ -932,5 +932,126 @@ test("R4 P0-1 HTTP E2E: short 2-message agent / custom_agent / checkpoint reques
     } finally {
         proxy.close();
         upstream.close();
+    }
+});
+
+test("R5 P0-B: prepareGoogle preserves verified remintBindings when old 'done'/'before' recur across off/warn/repair modes", async () => {
+    const core = createCore();
+    const cfg = defaultConfig(100_000);
+    const savedMode = process.env.BILI_FOLD_RECONCILE;
+    try {
+        for (const mode of ["off", "warn", "repair"] as const) {
+            process.env.BILI_FOLD_RECONCILE = mode;
+            const session = getSession(`r5-p0b-prepare-${mode}-${Date.now()}`, cfg);
+            const rawHistory: GoogleRequestBody = {
+                contents: [
+                    { role: "user", parts: [{ text: "original" }] },
+                    { role: "model", parts: [{ text: "ack" }] },
+                    { role: "user", parts: [{ text: "repeat" }] },
+                    { role: "model", parts: [{ text: "ok" }] },
+                    { role: "user", parts: [{ text: "go" }] },
+                    { role: "model", parts: [{ text: "done" }] },
+                    { role: "user", parts: [{ text: "before" }] },
+                ],
+            };
+            const converted = googleToCore(rawHistory).msgs;
+            session.state.blocks.push({
+                blockId: "b1",
+                tier: 1,
+                summary: "folded b1",
+                directMessageIds: converted.slice(1, 5).map((m) => m.id),
+                directBlockIds: [],
+                effectiveMessageIds: converted.slice(1, 5).map((m) => m.id),
+                compressedTokens: 200,
+                createdAt: Date.now(),
+                runId: "r1",
+                active: true,
+                survivedCount: 0,
+            });
+            converted.forEach((m, i) => {
+                const ref = `m${String(i + 1).padStart(5, "0")}`;
+                session.state.messageRefs.byRaw[m.id] = ref;
+                session.state.messageRefs.byRef[ref] = m.id;
+            });
+            session.state.lastPassIds = [converted[0]!.id, converted[5]!.id, converted[6]!.id];
+
+            const fakeOpts = {
+                port: 0,
+                host: "127.0.0.1",
+                upstream: "http://127.0.0.1",
+                routes: {},
+                modelContextLimit: 100_000,
+                kernelConfig: cfg,
+                compress: { injectTool: true, injectNudge: false },
+                sessionHeader: "x-acp-session",
+                log: false,
+                debug: false,
+                passthrough: false,
+                autoUpdate: false,
+                compat: { roles: {} },
+                streamErrorShape: "protocol",
+                passthroughSource: null,
+                autoRestartOnUpdate: false,
+                updateTag: "latest",
+                advisoryCheck: false,
+                releaseNotesCheck: false,
+                mitm: { enabled: false, domains: [] },
+            } as unknown as ProxyOptions;
+            const fakeReq = { headers: {}, url: "/v1internal:streamGenerateContent?alt=sse" } as unknown as http.IncomingMessage;
+            const runPrepare = (body: GoogleRequestBody) =>
+                prepareGoogle(
+                    body,
+                    fakeOpts,
+                    core,
+                    cfg,
+                    defaultPrompts,
+                    sanitizePackSurface({}),
+                    () => {},
+                    session,
+                    false,
+                    100_000,
+                    "gemini-4-neon-xhigh",
+                    true,
+                    true,
+                    "http://127.0.0.1",
+                    fakeReq,
+                );
+
+            // Turn 1: re-execute original -> ack -> repeat -> ok -> go
+            const turn1Body: GoogleRequestBody = { contents: rawHistory.contents.slice(0, 5) };
+            await runPrepare(turn1Body);
+            assert.equal(Object.keys(session.state.remintBindings ?? {}).length, 4, `${mode} Turn 1 must mint 4 bindings`);
+
+            // Turn 2: model repeats old 'done' + new question
+            const turn2Body: GoogleRequestBody = {
+                contents: [
+                    ...rawHistory.contents.slice(0, 5),
+                    { role: "model", parts: [{ text: "done" }] },
+                    { role: "user", parts: [{ text: "new question" }] },
+                ],
+            };
+            const p2 = await runPrepare(turn2Body);
+            assert.equal(Object.keys(session.state.remintBindings ?? {}).length, 4, `${mode} Turn 2 repeated 'done' must keep 4 bindings`);
+            for (const label of ["ack", "repeat", "ok", "go"]) {
+                assert.ok(p2.body.includes(label), `${mode} Turn 2 outbound must retain '${label}'`);
+            }
+
+            // Turn 3: old 'before' repeats too
+            const turn3Body: GoogleRequestBody = {
+                contents: [
+                    ...turn2Body.contents,
+                    { role: "user", parts: [{ text: "before" }] },
+                    { role: "model", parts: [{ text: "continue" }] },
+                ],
+            };
+            const p3 = await runPrepare(turn3Body);
+            assert.equal(Object.keys(session.state.remintBindings ?? {}).length, 4, `${mode} Turn 3 must still keep 4 bindings`);
+            for (const label of ["ack", "repeat", "ok", "go"]) {
+                assert.ok(p3.body.includes(label), `${mode} Turn 3 outbound must retain '${label}'`);
+            }
+        }
+    } finally {
+        if (savedMode === undefined) delete process.env.BILI_FOLD_RECONCILE;
+        else process.env.BILI_FOLD_RECONCILE = savedMode;
     }
 });

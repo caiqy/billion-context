@@ -85,39 +85,87 @@ export const KSTATE_RESIDUAL_FIELDS = [
     "viewLatches", "emergencyTruncateLatch", "absorbed", "rules", "nudge",
     "stats", "terminalStreak", "nextRuleId", "deadRefs", "sweptOrphanCallIds",
     "renderDeferredRefs", "refLedgerAligned", "timestampsHighWaterRefSeq", "remintBindings",
+    "remintProvenance",
 ] as const;
 
-/** Shared lossless sanitizer for `remintBindings` (P0-B / P2-2): strips
+function isProvenanceAttestedFor(entry: unknown, targetBase: string): entry is string {
+    return typeof entry === "string" && (entry === `v:${targetBase}` || entry === `a:${targetBase}`);
+}
+
+/** Shared lossless sanitizer for `remintBindings` (P0-A / P0-B / P2-2): strips
  *  malformed/identity entries and — whenever a non-empty `liveTargets` universe
- *  is provided — removes ONLY bindings whose target is demonstrably dead. Used
- *  identically by live saves (`serializeKstateResidual`) and rollback/ingest
+ *  is provided — removes bindings whose target is demonstrably dead UNLESS the
+ *  entry carries attested dormant provenance (`v:` or `a:`) AND its source is
+ *  still covered by a non-expanded, non-retired block. Used identically by live
+ *  saves (`serializeKstateResidual`) and rollback/ingest
  *  (`serializeKstateResidualFromKstateJson`) so both paths stay byte-aligned. */
 function sanitizeRemintBindings(
     raw: unknown,
     liveTargets?: ReadonlySet<string>,
+    rawProvenance?: unknown,
+    nonRetiredBlockSources?: ReadonlySet<string>,
 ): Record<string, string> | undefined {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
     const entries = Object.entries(raw as Record<string, unknown>);
     if (entries.length === 0) return undefined;
+    const prov =
+        rawProvenance && typeof rawProvenance === "object" && !Array.isArray(rawProvenance)
+            ? (rawProvenance as Record<string, unknown>)
+            : undefined;
     const filterByLive = liveTargets !== undefined && liveTargets.size > 0;
     const out: Record<string, string> = {};
     for (const [k, v] of entries) {
         if (typeof v !== "string" || v.length === 0 || v === k) continue;
-        if (filterByLive && !liveTargets.has(baseIdOf(v))) continue;
+        const tb = baseIdOf(v);
+        if (filterByLive && !liveTargets.has(tb)) {
+            const dormantAttested =
+                nonRetiredBlockSources !== undefined &&
+                nonRetiredBlockSources.has(baseIdOf(k)) &&
+                isProvenanceAttestedFor(prov?.[k], tb);
+            if (!dormantAttested) continue;
+        }
         out[k] = v;
     }
     return Object.keys(out).length > 0 ? out : undefined;
 }
 
-/** Losslessly prune dead `remintBindings` entries inside the egress kstate
- *  residual (P0-B): remove ONLY bindings whose target is demonstrably dead
- *  (absent from `messageRefs`, `lastPassIds`, and all block coverage). NEVER
- *  hard-truncate live disambiguation bindings by an arbitrary count cap — on
- *  cold restart without `lastPassIds`, dropping a live binding deterministically
- *  causes the old covering block to swallow the legitimate duplicate message. */
-function compactRemintBindingsForResidual(
-    state: CompressionState,
+/** Pair sanitized `remintBindings` with its matching `remintProvenance` map.
+ *  Preserves existing `"v:"` / `"a:"` provenance matching the kept target; for
+ *  pre-provenance legacy bindings whose target is currently live in
+ *  `liveTargets`, stamps `"a:<targetBase>"` so a subsequent partial/short
+ *  request + cold reload recognizes them as legitimately attested dormant
+ *  identities (without falsely claiming `"v:"` clean verification). */
+function sanitizeRemintProvenance(
+    rawProvenance: unknown,
+    keptBindings: Record<string, string> | undefined,
+    liveTargets?: ReadonlySet<string>,
 ): Record<string, string> | undefined {
+    if (!keptBindings) return undefined;
+    const prov =
+        rawProvenance && typeof rawProvenance === "object" && !Array.isArray(rawProvenance)
+            ? (rawProvenance as Record<string, unknown>)
+            : undefined;
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(keptBindings)) {
+        const tb = baseIdOf(v);
+        const existing = prov?.[k];
+        if (isProvenanceAttestedFor(existing, tb)) {
+            out[k] = existing;
+        } else if (liveTargets !== undefined && liveTargets.has(tb)) {
+            out[k] = `a:${tb}`;
+        }
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Losslessly prune dead `remintBindings` entries inside the egress kstate
+ *  residual (P0-A / P0-B): remove ONLY bindings whose target is demonstrably
+ *  dead (neither live in `messageRefs`/`lastPassIds`/blocks NOR dormant-attested
+ *  with a live covering block). NEVER hard-truncate live disambiguation
+ *  bindings by an arbitrary count cap. */
+function compactRemintStateForResidual(
+    state: CompressionState,
+): { bindings: Record<string, string> | undefined; provenance: Record<string, string> | undefined } {
     const liveTargets = new Set<string>();
     if (state.messageRefs?.byRaw) {
         for (const id of Object.keys(state.messageRefs.byRaw)) {
@@ -127,20 +175,40 @@ function compactRemintBindingsForResidual(
     if (Array.isArray(state.lastPassIds)) {
         for (const id of state.lastPassIds) liveTargets.add(baseIdOf(id));
     }
+    const nonRetiredBlockSources = new Set<string>();
     for (const block of state.blocks) {
         for (const id of block.effectiveMessageIds) {
-            liveTargets.add(baseIdOf(id));
+            const b = baseIdOf(id);
+            liveTargets.add(b);
+            if (block.expanded !== true && block.retired !== true) {
+                nonRetiredBlockSources.add(b);
+            }
         }
     }
-    return sanitizeRemintBindings(state.remintBindings, liveTargets);
+    const bindings = sanitizeRemintBindings(
+        state.remintBindings,
+        liveTargets,
+        state.remintProvenance,
+        nonRetiredBlockSources,
+    );
+    const provenance = sanitizeRemintProvenance(
+        state.remintProvenance,
+        bindings,
+        liveTargets,
+    );
+    return { bindings, provenance };
 }
 
 export function serializeKstateResidual(state: CompressionState): string {
     const residual: Record<string, unknown> = {};
+    const compact = compactRemintStateForResidual(state);
     for (const field of KSTATE_RESIDUAL_FIELDS) {
         if (field === "remintBindings") {
-            const compact = compactRemintBindingsForResidual(state);
-            if (compact !== undefined) residual[field] = compact;
+            if (compact.bindings !== undefined) residual[field] = compact.bindings;
+            continue;
+        }
+        if (field === "remintProvenance") {
+            if (compact.provenance !== undefined) residual[field] = compact.provenance;
             continue;
         }
         const value = (state as unknown as Record<string, unknown>)[field];
@@ -149,16 +217,24 @@ export function serializeKstateResidual(state: CompressionState): string {
     return JSON.stringify(residual);
 }
 
+function canonicalStringRecord(raw: unknown): Array<[string, string]> {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+    return Object.entries(raw as Record<string, unknown>)
+        .filter((e): e is [string, string] => typeof e[1] === "string" && e[1].length > 0)
+        .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+}
+
 function canonicalRemintBindingsKey(kstateJson: string | null): string {
     if (!kstateJson) return "";
     try {
-        const parsed = JSON.parse(kstateJson) as { remintBindings?: unknown };
-        const rb = parsed?.remintBindings;
-        if (!rb || typeof rb !== "object" || Array.isArray(rb)) return "";
-        const entries = Object.entries(rb as Record<string, unknown>)
-            .filter((e): e is [string, string] => typeof e[1] === "string" && e[1].length > 0)
-            .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-        return JSON.stringify(entries);
+        const parsed = JSON.parse(kstateJson) as {
+            remintBindings?: unknown;
+            remintProvenance?: unknown;
+        };
+        const bindings = canonicalStringRecord(parsed?.remintBindings);
+        const provenance = canonicalStringRecord(parsed?.remintProvenance);
+        if (bindings.length === 0 && provenance.length === 0) return "";
+        return JSON.stringify([bindings, provenance]);
     } catch {
         return "";
     }
@@ -199,6 +275,7 @@ export function egressBlockLastKstate(
 export function serializeKstateResidualFromKstateJson(
     kstateJson: string,
     liveIds?: Iterable<string>,
+    blockSourceIds?: Iterable<string>,
 ): string {
     let kstate: Record<string, unknown>;
     try {
@@ -217,12 +294,33 @@ export function serializeKstateResidualFromKstateJson(
             if (typeof id === "string" && id.length > 0) liveTargets.add(baseIdOf(id));
         }
     }
+    let nonRetiredBlockSources: Set<string> | undefined;
+    if (blockSourceIds !== undefined) {
+        nonRetiredBlockSources = new Set<string>();
+        for (const id of blockSourceIds) {
+            if (typeof id === "string" && id.length > 0) nonRetiredBlockSources.add(baseIdOf(id));
+        }
+    }
+    const cleanedBindings = sanitizeRemintBindings(
+        kstate["remintBindings"],
+        liveTargets,
+        kstate["remintProvenance"],
+        nonRetiredBlockSources,
+    );
+    const cleanedProvenance = sanitizeRemintProvenance(
+        kstate["remintProvenance"],
+        cleanedBindings,
+        liveTargets,
+    );
     const residual: Record<string, unknown> = {};
     for (const field of KSTATE_RESIDUAL_FIELDS) {
         if (field === "deadRefs") continue; // not in kstateJson (dedicated table)
         if (field === "remintBindings") {
-            const cleaned = sanitizeRemintBindings(kstate[field], liveTargets);
-            if (cleaned !== undefined) residual[field] = cleaned;
+            if (cleanedBindings !== undefined) residual[field] = cleanedBindings;
+            continue;
+        }
+        if (field === "remintProvenance") {
+            if (cleanedProvenance !== undefined) residual[field] = cleanedProvenance;
             continue;
         }
         const value = kstate[field];
@@ -459,7 +557,7 @@ export function rebuildEgressKstateOverlay(
             const sidecar = JSON.parse(blockReplay.kstate) as Record<string, unknown>;
             parsedSidecar = sidecar;
             for (const field of KSTATE_RESIDUAL_FIELDS) {
-                if (field === "remintBindings") continue; // validated & explicitly cleared below
+                if (field === "remintBindings" || field === "remintProvenance") continue; // validated & explicitly cleared below
                 if (sidecar[field] !== undefined) out[field] = sidecar[field];
             }
         } catch {
@@ -602,28 +700,58 @@ export function rebuildEgressKstateOverlay(
     }
     if (Object.keys(byRaw).length > 0) out["messageRefs"] = { byRaw, byRef };
     if (Object.keys(tsStamps).length > 0) out["tsStamps"] = tsStamps;
-    // P2-1 / P2-A: explicit clear & authoritative live-target validation for
-    // remintBindings. In egress replay, `view` + `rebuiltBlocks` IS the
-    // authoritative live universe (an empty universe means zero live targets —
-    // never keep orphaned bindings when both view and blocks are empty).
+    // P0-A / P2-1 / P2-A: explicit clear & authoritative live + dormant-provenance
+    // validation for `remintBindings` and `remintProvenance`.
+    // - Live: `baseIdOf(v)` is present in `byRaw` (live egress view) or rebuilt
+    //   blocks.
+    // - Dormant: when a short/partial request temporarily replaced `egress_state`
+    //   (`view.length > 0`), a binding whose source is still covered by a
+    //   non-expanded, non-retired block AND carries attested provenance (`v:` or
+    //   `a:` matching `baseIdOf(v)`) survives cold reload cleanly.
+    // - Orphaned/dead: when view & blocks are empty OR an absent target lacks
+    //   provenance / covering block, the entry is pruned (never resurrected).
     if (parsedSidecar !== null) {
         const rawBindings = parsedSidecar["remintBindings"];
+        const rawProvObj = parsedSidecar["remintProvenance"];
+        const rawProv =
+            rawProvObj && typeof rawProvObj === "object" && !Array.isArray(rawProvObj)
+                ? (rawProvObj as Record<string, unknown>)
+                : undefined;
         if (rawBindings && typeof rawBindings === "object" && !Array.isArray(rawBindings)) {
             const validTargets = new Set<string>();
             for (const id of Object.keys(byRaw)) validTargets.add(baseIdOf(id));
+            const nonRetiredBlockSources = new Set<string>();
             const rebuiltBlocks = Array.isArray(out["blocks"]) ? (out["blocks"] as CompressionBlock[]) : [];
             for (const b of rebuiltBlocks) {
-                for (const id of b.effectiveMessageIds ?? []) validTargets.add(baseIdOf(id));
+                const activeCover = b.expanded !== true && b.retired !== true;
+                for (const id of b.effectiveMessageIds ?? []) {
+                    const base = baseIdOf(id);
+                    validTargets.add(base);
+                    if (activeCover) nonRetiredBlockSources.add(base);
+                }
             }
             const validated: Record<string, string> = {};
+            const validatedProv: Record<string, string> = {};
             for (const [k, v] of Object.entries(rawBindings as Record<string, unknown>)) {
                 if (typeof v !== "string" || v.length === 0 || v === k) continue;
-                if (!validTargets.has(baseIdOf(v))) continue;
+                const tb = baseIdOf(v);
+                const provEntry = rawProv?.[k];
+                const attested = isProvenanceAttestedFor(provEntry, tb);
+                const isLive = validTargets.has(tb);
+                const isDormant =
+                    !isLive &&
+                    view.length > 0 &&
+                    attested &&
+                    nonRetiredBlockSources.has(baseIdOf(k));
+                if (!isLive && !isDormant) continue;
                 validated[k] = v;
+                if (attested) validatedProv[k] = provEntry;
             }
             out["remintBindings"] = Object.keys(validated).length > 0 ? validated : undefined;
+            out["remintProvenance"] = Object.keys(validatedProv).length > 0 ? validatedProv : undefined;
         } else {
             out["remintBindings"] = undefined;
+            out["remintProvenance"] = undefined;
         }
     }
     return out;

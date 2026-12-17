@@ -39,6 +39,11 @@ export function mergeState(parsed: CompressionState): CompressionState {
             : fresh.remintBindings !== undefined
                 ? { remintBindings: fresh.remintBindings }
                 : {}),
+        ...(parsed.remintProvenance !== undefined
+            ? { remintProvenance: parsed.remintProvenance }
+            : fresh.remintProvenance !== undefined
+                ? { remintProvenance: fresh.remintProvenance }
+                : {}),
         hiddenOrphanRefs: parsed.hiddenOrphanRefs ?? fresh.hiddenOrphanRefs,
         // #2362: without this a restart forgets which refs are dead and the
         // model re-learns each one by failing a compress call again.
@@ -113,5 +118,6 @@ export const COMPRESSION_STATE_FIELDS: readonly (keyof CompressionState)[] = (()
     const probe = createInitialState();
     probe.timestampsHighWaterRefSeq = 0; // conditionally-spread; undefined on a fresh state
     probe.remintBindings = {}; // conditionally-spread; undefined on a fresh state
+    probe.remintProvenance = {}; // conditionally-spread; undefined on a fresh state
     return Object.keys(mergeState(probe)) as (keyof CompressionState)[];
 })();
