@@ -434,6 +434,10 @@ describe("issue #8135: remint persistence across turns & prune signed-lead backs
       "h_1000000000000004",
     ];
     state.blocks.push(activeBlock("b1", b1Ids));
+    // Every real session that created b1 has already assigned m00001 to its
+    // opening message USER0; a short interleaved pass only overwrites lastPassIds.
+    state.messageRefs.byRaw[USER0] = "m00001";
+    state.messageRefs.byRef["m00001"] = USER0;
     // Simulate a short interleaved request that overwrote lastPassIds with 2 unrelated messages.
     state.lastPassIds = ["h_9999999999999991", "h_9999999999999992"];
 
@@ -1234,5 +1238,252 @@ describe("issue #8135: remint persistence across turns & prune signed-lead backs
         `count=${count} must not remint any historical block item across 5 known historical refs`,
       );
     }
+  });
+
+  it("P0-1: cold restart preserves all live _1 bindings across Pass 1, Pass 2 after appending Q&A, and 2nd cold restart across all anchor layouts", () => {
+    const core = createCore();
+    const cfg = defaultConfig(500_000);
+    const layouts = [
+      "opening+firstAnswer+twoFresh",
+      "opening+firstAnswer",
+      "freshAtZero",
+      "directFromDupes",
+    ] as const;
+
+    for (const dupCount of [3, 129]) {
+      for (const layout of layouts) {
+        const firstAns = "h_0000000000090000";
+        const dupIds = Array.from(
+          { length: dupCount },
+          (_, i) => `h_000000000009${String(i + 1).padStart(4, "0")}`,
+        );
+        const fresh1 = "h_0000000000099901";
+        const fresh2 = "h_0000000000099902";
+
+        const coldState = createInitialState();
+        coldState.blocks.push(activeBlock("b1", [firstAns, ...dupIds]));
+        coldState.remintBindings = Object.fromEntries(dupIds.map((id) => [id, `${id}_1`]));
+
+        let seq = 1;
+        const addRef = (raw: string) => {
+          const ref = `m${String(seq++).padStart(5, "0")}`;
+          coldState.messageRefs.byRaw[raw] = ref;
+          coldState.messageRefs.byRef[ref] = raw;
+        };
+
+        const baseIncoming: CoreMessage[] = [];
+        if (layout === "opening+firstAnswer+twoFresh") {
+          addRef(USER0);
+          addRef(fresh1);
+          addRef(fresh2);
+          baseIncoming.push(
+            user(USER0, "open"),
+            { id: firstAns, role: "assistant", contentType: "text", text: "first answer" },
+            user(fresh1, "new user anchor"),
+            { id: fresh2, role: "assistant", contentType: "text", text: "fresh anchor" },
+          );
+        } else if (layout === "opening+firstAnswer") {
+          addRef(USER0);
+          baseIncoming.push(
+            user(USER0, "open"),
+            { id: firstAns, role: "assistant", contentType: "text", text: "first answer" },
+          );
+        } else if (layout === "freshAtZero") {
+          addRef(fresh1);
+          baseIncoming.push(user(fresh1, "fresh anchor at 0"));
+        }
+        for (let i = 0; i < dupIds.length; i++) {
+          const id = dupIds[i]!;
+          addRef(`${id}_1`);
+          baseIncoming.push(
+            i % 2 === 0
+              ? user(id, `dup-item-${i}`)
+              : { id, role: "assistant", contentType: "text", text: `dup-item-${i}` },
+          );
+        }
+
+        // Cold Pass 1
+        const pass1 = core.processTurn({
+          messages: baseIncoming,
+          state: coldState,
+          config: cfg,
+          tokenCount: 5000,
+        });
+        assert.equal(
+          pass1.messages.filter((m) => (m.text ?? "").includes("dup-item-")).length,
+          dupCount,
+          `Pass 1 failed for dupCount=${dupCount}, layout=${layout}`,
+        );
+
+        // Pass 2: append brand-new Q&A (reachesTail becomes false!)
+        const withAppend: CoreMessage[] = [
+          ...baseIncoming,
+          user("h_0000000000099991", "appended user question"),
+          { id: "h_0000000000099992", role: "assistant", contentType: "text", text: "appended model reply" },
+        ];
+        const pass2 = core.processTurn({
+          messages: withAppend,
+          state: pass1.state,
+          config: cfg,
+          tokenCount: 6000,
+        });
+        assert.equal(
+          pass2.messages.filter((m) => (m.text ?? "").includes("dup-item-")).length,
+          dupCount,
+          `Pass 2 (after append) failed for dupCount=${dupCount}, layout=${layout}`,
+        );
+        assert.equal(Object.keys(pass2.state.remintBindings ?? {}).length, dupCount);
+
+        // 2nd Cold Restart (drop lastPassIds again)
+        const coldState2: CompressionState = {
+          ...pass2.state,
+          lastPassIds: undefined,
+        };
+        const pass3 = core.processTurn({
+          messages: withAppend,
+          state: coldState2,
+          config: cfg,
+          tokenCount: 6000,
+        });
+        assert.equal(
+          pass3.messages.filter((m) => (m.text ?? "").includes("dup-item-")).length,
+          dupCount,
+          `2nd cold restart failed for dupCount=${dupCount}, layout=${layout}`,
+        );
+      }
+    }
+  });
+
+  it("P0-3: cold restart disambiguates first-ever new trailing duplicate without reminting sandwiched old small blocks", () => {
+    const core = createCore();
+    const cfg = defaultConfig(200_000);
+    const ack = "h_00000000000a0001";
+    const repeat = "h_00000000000a0002";
+    const ok = "h_00000000000a0003";
+    const go = "h_00000000000a0004";
+    const recent = "h_00000000000a0010";
+    const now = "h_00000000000a0011";
+    const ready = "h_00000000000a0012";
+
+    // Cold egress state: lastPassIds===undefined, remintBindings===undefined,
+    // messageRefs.byRaw restored from live view [initial, recent, now].
+    const coldState = createInitialState();
+    coldState.blocks.push(activeBlock("b1", [ack, repeat, ok, go]));
+    for (const [id, ref] of [
+      [USER0, "m00001"],
+      [recent, "m00004"],
+      [now, "m00005"],
+    ] as const) {
+      coldState.messageRefs.byRaw[id] = ref;
+      coldState.messageRefs.byRef[ref] = id;
+    }
+
+    const incoming: CoreMessage[] = [
+      user(USER0, "initial"),
+      { id: ack, role: "assistant", contentType: "text", text: "ack" },
+      user(repeat, "repeat"),
+      { id: ok, role: "assistant", contentType: "text", text: "ok" },
+      user(recent, "recent"),
+      { id: now, role: "assistant", contentType: "text", text: "now" },
+      { id: ready, role: "assistant", contentType: "text", text: "ready" },
+      user(go, "go"),
+    ];
+    const pass1 = core.processTurn({ messages: incoming, state: coldState, config: cfg, tokenCount: 1000 });
+    assert.ok(
+      pass1.messages.some((m) => (m.text ?? "").includes("go")),
+      "cold restart pass 1 must preserve new trailing duplicate 'go'",
+    );
+    assert.equal(pass1.state.remintBindings?.[go], `${go}_1`);
+
+    const pass2 = core.processTurn({ messages: incoming, state: pass1.state, config: cfg, tokenCount: 1000 });
+    assert.ok(
+      pass2.messages.some((m) => (m.text ?? "").includes("go")),
+      "cold restart pass 2 must stay consistent and keep 'go'",
+    );
+
+    // Negative check: an old 1-msg block b2 sandwiched BEFORE live tail(m00022)
+    // must NOT be falsely reminted on cold reload.
+    const smallX = "h_00000000000a0055";
+    const coldSandwiched = createInitialState();
+    coldSandwiched.blocks.push(activeBlock("b1", [ack, repeat, ok]));
+    coldSandwiched.blocks.push(activeBlock("b2", [smallX]));
+    for (const [id, ref] of [
+      [USER0, "m00001"],
+      [recent, "m00012"],
+      [now, "m00022"],
+    ] as const) {
+      coldSandwiched.messageRefs.byRaw[id] = ref;
+      coldSandwiched.messageRefs.byRef[ref] = id;
+    }
+    const sandTurn = core.processTurn({
+      messages: [
+        user(USER0, "initial"),
+        { id: ack, role: "assistant", contentType: "text", text: "ack" },
+        user(repeat, "repeat"),
+        { id: ok, role: "assistant", contentType: "text", text: "ok" },
+        user(recent, "mid"),
+        user(smallX, "old-small-folded"),
+        { id: now, role: "assistant", contentType: "text", text: "live-tail" },
+      ],
+      state: coldSandwiched,
+      config: cfg,
+      tokenCount: 1000,
+    });
+    assert.equal(sandTurn.state.remintBindings, undefined, "sandwiched small block before live tail must NOT be reminted");
+    assert.ok(!sandTurn.messages.some((m) => (m.text ?? "").includes("old-small-folded")));
+  });
+
+  it("P1-1: unknown opening + repeated 4-msg sequence + two brand-new trailing messages preserves all 4 repeats", () => {
+    const core = createCore();
+    const cfg = defaultConfig(100_000);
+    const ids = [1, 2, 3, 4].map((n) => `h_00000000000b000${n}`);
+    const state = createInitialState();
+    state.blocks.push(activeBlock("b1", ids));
+    state.messageRefs.byRaw[USER0] = "m00001";
+    state.messageRefs.byRef["m00001"] = USER0;
+    state.lastPassIds = ["h_00000000000b0099"];
+
+    const incoming: CoreMessage[] = [
+      user("h_00000000000b0088", "new: please repeat this exact sequence"),
+      { id: ids[0]!, role: "assistant", contentType: "text", text: "ack" },
+      user(ids[1]!, "repeat"),
+      { id: ids[2]!, role: "assistant", contentType: "text", text: "ok" },
+      user(ids[3]!, "go"),
+      { id: "h_00000000000b0091", role: "assistant", contentType: "text", text: "done" },
+      user("h_00000000000b0092", "finally"),
+    ];
+    const turn = core.processTurn({ messages: incoming, state, config: cfg, tokenCount: 800 });
+    const texts = turn.messages.map((m) => m.text ?? "");
+    for (const label of ["ack", "repeat", "ok", "go", "done", "finally"]) {
+      assert.ok(
+        texts.some((t) => t.includes(label)),
+        `expected '${label}' to survive, got ${JSON.stringify(texts)}`,
+      );
+    }
+  });
+
+  it("P1-4: active+retired block NEVER triggers echo suppression or binding self-healing", () => {
+    const core = createCore();
+    const cfg = defaultConfig(100_000);
+    const ids = [1, 2, 3, 4].map((n) => `h_00000000000c000${n}`);
+    const state = createInitialState();
+    state.blocks.push({ ...activeBlock("b1", ids), active: true, retired: true });
+    state.remintBindings = Object.fromEntries(ids.map((id) => [id, `${id}_1`]));
+    state.lastPassIds = [USER0, ...ids.map((id) => `${id}_1`), HASH_C];
+    state.messageRefs.byRaw[USER0] = "m00001";
+    state.messageRefs.byRef["m00001"] = USER0;
+
+    const incoming: CoreMessage[] = [
+      user(USER0, "open"),
+      ...ids.map((id, i) => user(id, `retired-live-${i}`)),
+      user(HASH_C, "tail"),
+    ];
+    const turn = core.processTurn({ messages: incoming, state, config: cfg, tokenCount: 800 });
+    assert.equal(
+      turn.messages.filter((m) => (m.text ?? "").includes("retired-live-")).length,
+      4,
+      "active+retired block has no summary carrier and must NEVER self-heal away bound live messages",
+    );
+    assert.equal(Object.keys(turn.state.remintBindings ?? {}).length, 4);
   });
 });
