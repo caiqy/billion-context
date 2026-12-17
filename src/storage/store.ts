@@ -48,6 +48,7 @@ import {
     diffBlockSet,
     egressBlockAppend,
     egressBlockLastKstate,
+    egressBlockUpdateLatestKstate,
     egressBlockReplay,
     egressBlockView,
     egressPointFork,
@@ -2455,7 +2456,12 @@ export class UnifiedStore {
                     }
                     const blockOps = diffBlockSet(prevBlocks, currentBlocks);
                     if (blockOps.length > 0) {
-                        const kstateResidual = serializeKstateResidualFromKstateJson(s.kstateJson);
+                        const liveIds: string[] = [];
+                        for (const r of input.refs) liveIds.push(r.rawId);
+                        for (const snap of currentBlocks.values()) {
+                            for (const id of snap.effectiveMessageIds ?? []) liveIds.push(id);
+                        }
+                        const kstateResidual = serializeKstateResidualFromKstateJson(s.kstateJson, liveIds);
                         this.egressBlockAppendOps(s.sessionId, blockOps, kstateResidual, Date.now());
                     }
                 }
@@ -3409,6 +3415,10 @@ export class UnifiedStore {
 
     egressBlockLastKstate(sessionId: string): string | null {
         return egressBlockLastKstate(this.db, sessionId);
+    }
+
+    egressBlockUpdateLatestKstate(sessionId: string, kstateJson: string): boolean {
+        return egressBlockUpdateLatestKstate(this.db, sessionId, kstateJson);
     }
 
     /** Fork/rollback reconstruction of the block set at the block's OWN

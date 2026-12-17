@@ -500,7 +500,6 @@ function collectProtectedSignedBatchIndices(
       hasDroppedSignedCall: boolean;
       hasSurvivingSignedPart: boolean;
       hasSurvivingSignedCall: boolean;
-      hasSurvivingSignedThought: boolean;
       hasSurvivingUnsignedCall: boolean;
       droppedSignedIndices: number[];
       droppedSignedCallIndices: number[];
@@ -527,7 +526,6 @@ function collectProtectedSignedBatchIndices(
         hasDroppedSignedCall: false,
         hasSurvivingSignedPart: false,
         hasSurvivingSignedCall: false,
-        hasSurvivingSignedThought: false,
         hasSurvivingUnsignedCall: false,
         droppedSignedIndices: [],
         droppedSignedCallIndices: [],
@@ -546,7 +544,6 @@ function collectProtectedSignedBatchIndices(
       } else {
         g.hasSurvivingSignedPart = true;
         if (m.contentType === "tool-call") g.hasSurvivingSignedCall = true;
-        if (m.contentType === "reasoning") g.hasSurvivingSignedThought = true;
       }
     }
     if (m.contentType === "tool-call") {

@@ -215,6 +215,24 @@ function stripOrphanedFunctionResponses(entry: Record<string, unknown>): Record<
     return { ...entry, parts: keptParts };
 }
 
+function salvageTrailingPartsForBudget(
+    entry: Record<string, unknown>,
+    budget: number,
+): Record<string, unknown> | undefined {
+    const clean = hasFunctionResponsePart(entry) ? stripOrphanedFunctionResponses(entry) : entry;
+    if (clean === undefined) return undefined;
+    if (v1ContentTokens(clean) <= budget) return clean;
+    const parts = partsArrayOf(clean);
+    if (parts.length <= 1) return undefined;
+    const kept: unknown[] = [];
+    for (let i = parts.length - 1; i >= 0; i--) {
+        const candidate: Record<string, unknown> = { ...clean, parts: [parts[i], ...kept] };
+        if (v1ContentTokens(candidate) > budget) break;
+        kept.unshift(parts[i]);
+    }
+    return kept.length > 0 ? { ...clean, parts: kept } : undefined;
+}
+
 export function truncateV1ContentsForBudget(
     contents: unknown,
     budget: number,
@@ -253,9 +271,9 @@ export function truncateV1ContentsForBudget(
             }
             const last = all[all.length - 1]!;
             if ((last as { role?: unknown }).role === "user") {
-                const stripped = stripOrphanedFunctionResponses(last);
-                if (stripped && v1ContentTokens(stripped) <= budget) {
-                    return { contents: [stripped], truncated: true, fits: true };
+                const salvaged = salvageTrailingPartsForBudget(last, budget);
+                if (salvaged) {
+                    return { contents: [salvaged], truncated: true, fits: true };
                 }
             }
         }
@@ -309,6 +327,27 @@ export function truncateV1ContentsForBudget(
             }
             if (v1ContentTokens(cleanLast) <= budget) {
                 return { contents: [cleanLast], truncated: true, fits: true };
+            }
+            // P2-3: when cleanLast carries multiple parts (e.g. a giant text
+            // attachment plus a short trailing checkpoint instruction), salvage
+            // the trailing part(s) that fit — merged with anchor if possible,
+            // or standalone otherwise.
+            const mergedPartBudget = budget - anchorTokens;
+            if (mergedPartBudget > 0) {
+                const tailPartsForMerge = salvageTrailingPartsForBudget(cleanLast, mergedPartBudget);
+                if (tailPartsForMerge !== undefined) {
+                    const mergedPartial: Record<string, unknown> = {
+                        ...anchor,
+                        parts: [...partsArrayOf(anchor), ...partsArrayOf(tailPartsForMerge)],
+                    };
+                    if (v1ContentTokens(mergedPartial) <= budget) {
+                        return { contents: [mergedPartial], truncated: true, fits: true };
+                    }
+                }
+            }
+            const salvagedStandalone = salvageTrailingPartsForBudget(cleanLast, budget);
+            if (salvagedStandalone !== undefined) {
+                return { contents: [salvagedStandalone], truncated: true, fits: true };
             }
         }
     }

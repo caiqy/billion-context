@@ -86,6 +86,28 @@ export const KSTATE_RESIDUAL_FIELDS = [
     "renderDeferredRefs", "refLedgerAligned", "timestampsHighWaterRefSeq", "remintBindings",
 ] as const;
 
+/** Shared lossless sanitizer for `remintBindings` (P0-B / P2-2): strips
+ *  malformed/identity entries and — whenever a non-empty `liveTargets` universe
+ *  is provided — removes ONLY bindings whose target is demonstrably dead. Used
+ *  identically by live saves (`serializeKstateResidual`) and rollback/ingest
+ *  (`serializeKstateResidualFromKstateJson`) so both paths stay byte-aligned. */
+function sanitizeRemintBindings(
+    raw: unknown,
+    liveTargets?: ReadonlySet<string>,
+): Record<string, string> | undefined {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    const entries = Object.entries(raw as Record<string, unknown>);
+    if (entries.length === 0) return undefined;
+    const filterByLive = liveTargets !== undefined && liveTargets.size > 0;
+    const out: Record<string, string> = {};
+    for (const [k, v] of entries) {
+        if (typeof v !== "string" || v.length === 0 || v === k) continue;
+        if (filterByLive && !liveTargets.has(baseIdOf(v))) continue;
+        out[k] = v;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /** Losslessly prune dead `remintBindings` entries inside the egress kstate
  *  residual (P0-B): remove ONLY bindings whose target is demonstrably dead
  *  (absent from `messageRefs`, `lastPassIds`, and all block coverage). NEVER
@@ -95,11 +117,6 @@ export const KSTATE_RESIDUAL_FIELDS = [
 function compactRemintBindingsForResidual(
     state: CompressionState,
 ): Record<string, string> | undefined {
-    const raw = state.remintBindings;
-    if (!raw || typeof raw !== "object") return undefined;
-    const entries = Object.entries(raw);
-    if (entries.length === 0) return undefined;
-
     const liveTargets = new Set<string>();
     if (state.messageRefs?.byRaw) {
         for (const id of Object.keys(state.messageRefs.byRaw)) {
@@ -114,14 +131,7 @@ function compactRemintBindingsForResidual(
             liveTargets.add(baseIdOf(id));
         }
     }
-
-    const out: Record<string, string> = {};
-    for (const [k, v] of entries) {
-        if (typeof v !== "string" || v.length === 0 || v === k) continue;
-        if (liveTargets.size > 0 && !liveTargets.has(baseIdOf(v))) continue;
-        out[k] = v;
-    }
-    return Object.keys(out).length > 0 ? out : undefined;
+    return sanitizeRemintBindings(state.remintBindings, liveTargets);
 }
 
 export function serializeKstateResidual(state: CompressionState): string {
@@ -177,34 +187,63 @@ export function egressBlockLastKstate(
     return typeof row?.kstate_json === "string" ? row.kstate_json : null;
 }
 
+/** P2-1: when all blocks have already been deleted (`current.size === 0`) so
+ *  no `U` op target exists in `egress_block_state`, refresh the latest
+ *  `egress_block_flow` row's kstate sidecar in place so an explicit clear (or
+ *  update) of `remintBindings` survives cold reload even while the flow view
+ *  still contains live messages. Earlier rows remain untouched for point forks. */
+export function egressBlockUpdateLatestKstate(
+    db: SqliteDatabase,
+    sessionId: string,
+    kstateJson: string,
+): boolean {
+    const row = db
+        .prepare(
+            "SELECT op_seq FROM egress_block_flow WHERE session_id = ? ORDER BY op_seq DESC LIMIT 1",
+        )
+        .get(sessionId) as { op_seq?: number } | undefined;
+    if (row?.op_seq === undefined) return false;
+    db.prepare(
+        "UPDATE egress_block_flow SET kstate_json = ? WHERE session_id = ? AND op_seq = ?",
+    ).run(kstateJson, sessionId, row.op_seq);
+    return true;
+}
+
 /** Serialize the kstate residual from the persisted `kstateJson` (the
  *  SessionRow's serialized kernel-state fields, EXCLUDING
  *  blocks/messageRefs/deadRefs/nextBlockId/nextRunId which come from
  *  dedicated tables). `deadRefs` is not in kstateJson (it has its own table),
  *  so it is skipped here — the sidecar carries the 12 in-kstateJson residual
  *  fields. Used by the block recorder (store.ts ingest) which only has the
- *  SessionRow, not the in-memory CompressionState. */
-export function serializeKstateResidualFromKstateJson(kstateJson: string): string {
+ *  SessionRow, not the in-memory CompressionState. Pass `liveIds` so dead
+ *  `remintBindings` targets are pruned identically to `serializeKstateResidual`. */
+export function serializeKstateResidualFromKstateJson(
+    kstateJson: string,
+    liveIds?: Iterable<string>,
+): string {
     let kstate: Record<string, unknown>;
     try {
         kstate = JSON.parse(kstateJson) as Record<string, unknown>;
     } catch {
         return "{}";
     }
+    const liveTargets = new Set<string>();
+    if (liveIds !== undefined) {
+        for (const id of liveIds) {
+            if (typeof id === "string" && id.length > 0) liveTargets.add(baseIdOf(id));
+        }
+    }
+    if (Array.isArray(kstate["lastPassIds"])) {
+        for (const id of kstate["lastPassIds"] as unknown[]) {
+            if (typeof id === "string" && id.length > 0) liveTargets.add(baseIdOf(id));
+        }
+    }
     const residual: Record<string, unknown> = {};
     for (const field of KSTATE_RESIDUAL_FIELDS) {
         if (field === "deadRefs") continue; // not in kstateJson (dedicated table)
         if (field === "remintBindings") {
-            // P2-B: apply the same lossless sanitization as serializeKstateResidual
-            // so rollback/ingest and live saves never diverge on binding shape.
-            const raw = kstate[field];
-            if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-                const cleaned: Record<string, string> = {};
-                for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-                    if (typeof v === "string" && v.length > 0 && v !== k) cleaned[k] = v;
-                }
-                if (Object.keys(cleaned).length > 0) residual[field] = cleaned;
-            }
+            const cleaned = sanitizeRemintBindings(kstate[field], liveTargets);
+            if (cleaned !== undefined) residual[field] = cleaned;
             continue;
         }
         const value = kstate[field];

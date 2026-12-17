@@ -372,3 +372,25 @@ test("#6457 H (P2-E): multi-turn conversation with oversized anchor drops anchor
     assert.match(JSON.stringify(res.contents), /compact checkpoint prompt/);
     assert.doesNotMatch(JSON.stringify(res.contents), /GIANT_ANCHOR_/);
 });
+
+test("#6457 I (P2-3): mixed user([functionResponse, giant_text, short_instruction]) salvages trailing instruction part", () => {
+    const contents = [
+        { role: "user", parts: [{ text: "initial task" }] },
+        { role: "model", parts: [{ functionCall: { name: "read", args: { path: "big" } } }, { text: "M".repeat(4000) }] },
+        {
+            role: "user",
+            parts: [
+                { functionResponse: { name: "read", response: { output: "R".repeat(4000) } } },
+                { text: "GIANT_ATTACHED_DOC_" + "D".repeat(8000) },
+                { text: "WRITE CHECKPOINT NOW" },
+            ],
+        },
+    ];
+    const res = truncateV1ContentsForBudget(contents, 60);
+    assert.equal(res.truncated, true);
+    assert.equal(res.fits, true, "P2-3: trailing short instruction part must be salvaged within budget");
+    const serialized = JSON.stringify(res.contents);
+    assert.match(serialized, /WRITE CHECKPOINT NOW/);
+    assert.doesNotMatch(serialized, /functionResponse/);
+    assert.doesNotMatch(serialized, /GIANT_ATTACHED_DOC_/);
+});

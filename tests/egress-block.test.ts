@@ -24,6 +24,7 @@ import { migrateSchema } from "../src/storage/schema.ts";
 import {
     egressBlockAppend,
     egressBlockLastKstate,
+    egressBlockUpdateLatestKstate,
     egressBlockView,
     egressBlockReplay,
     egressPointFork,
@@ -31,6 +32,7 @@ import {
     rebuildEgressKstateOverlay,
     remintBindingsChangedInResidual,
     serializeKstateResidual,
+    serializeKstateResidualFromKstateJson,
     EgressBlockCorruptError,
     type EgressBlockOp,
     type EgressBlockSnapshot,
@@ -464,5 +466,37 @@ test("P2-1 & P3-2: remintBindings explicit clearing, live-target validation, and
         many.remintBindings = bindings;
         const lossless = JSON.parse(serializeKstateResidual(many)) as { remintBindings?: Record<string, string> };
         assert.equal(Object.keys(lossless.remintBindings ?? {}).length, 200, "all 200 live disambiguation bindings must survive losslessly");
+
+        // P2-1: zero blocks + non-empty live view still persists explicit clear of remintBindings.
+        const SZero = "sess-remint-zero-blocks";
+        egressBlockAppend(H.db, SZero, [
+            { type: "I", blockId: "b1", snapshot: snap({ active: true }) },
+        ], kstateTurn1, 1_000);
+        // Delete the only block while remintBindings is still present on the D row.
+        egressBlockAppend(H.db, SZero, [
+            { type: "D", blockId: "b1", snapshot: snap({ reaped: true }) },
+        ], kstateTurn1, 2_000);
+        assert.equal(egressBlockView(H.db, SZero).size, 0);
+        assert.equal(remintBindingsChangedInResidual(egressBlockLastKstate(H.db, SZero), kstateTurn2), true);
+        assert.equal(egressBlockUpdateLatestKstate(H.db, SZero, kstateTurn2), true);
+        const zeroReplay = egressBlockReplay(H.db, SZero, 2);
+        const zeroOverlay = rebuildEgressKstateOverlay(zeroReplay, [
+            { rid: 2, msgid: "h_aaaaaaaaaaaaaaaa_1", type: "text", role: "user", tokens: 5, bytes: "{}", opSeq: 1, ts: 1 },
+        ]);
+        assert.equal(zeroOverlay["remintBindings"], undefined, "P2-1: cleared remintBindings must persist even when 0 blocks remain and live view still holds A_1");
+
+        // P2-2: serializeKstateResidualFromKstateJson prunes dead targets identically to serializeKstateResidual.
+        const kstateRaw = JSON.stringify({
+            remintBindings: {
+                h_aaaaaaaaaaaaaaaa: "h_aaaaaaaaaaaaaaaa_1",
+                h_deaddeaddeaddead: "h_deaddeaddeaddead_1",
+            },
+        });
+        const fromJson = JSON.parse(
+            serializeKstateResidualFromKstateJson(kstateRaw, ["h_aaaaaaaaaaaaaaaa_1"]),
+        ) as { remintBindings?: Record<string, string> };
+        assert.deepEqual(fromJson.remintBindings, {
+            h_aaaaaaaaaaaaaaaa: "h_aaaaaaaaaaaaaaaa_1",
+        }, "P2-2: rollback/ingest serializer must prune dead remintBindings targets identically to live serializer");
     } finally { close(H); }
 });

@@ -806,6 +806,7 @@ export interface EgressOpLogStore {
      *  the production UnifiedStore implements both. */
     egressBlockView?(sessionId: string): Map<string, EgressBlockSnapshot>;
     egressBlockLastKstate?(sessionId: string): string | null;
+    egressBlockUpdateLatestKstate?(sessionId: string, kstateJson: string): boolean;
     egressBlockAppendOps?(sessionId: string, ops: EgressBlockOp[], kstateJson: string | null, nowMs: number): number[];
     /** discussions/8312 (the table-as-input-domain flip): the FOLD write —
       *  the message batch and the block batch in ONE transaction (either
@@ -1465,15 +1466,19 @@ function computeFoldBlockPlan(
             // stays put) but remintBindings changed or were cleared, emit one
             // no-op U carrying the updated sidecar so cold reload cannot
             // resurrect cleared bindings.
-            if (current.size > 0 && typeof store.egressBlockLastKstate === "function") {
+            if (typeof store.egressBlockLastKstate === "function") {
                 const lastKstate = store.egressBlockLastKstate(sessionId);
                 if (remintBindingsChangedInResidual(lastKstate, kstateJson)) {
-                    const first = current.entries().next().value as [string, EgressBlockSnapshot] | undefined;
-                    if (first) {
-                        return {
-                            ops: [{ type: "U", blockId: first[0], snapshot: first[1] }],
-                            kstateJson,
-                        };
+                    if (current.size > 0) {
+                        const first = current.entries().next().value as [string, EgressBlockSnapshot] | undefined;
+                        if (first) {
+                            return {
+                                ops: [{ type: "U", blockId: first[0], snapshot: first[1] }],
+                                kstateJson,
+                            };
+                        }
+                    } else if (typeof store.egressBlockUpdateLatestKstate === "function") {
+                        store.egressBlockUpdateLatestKstate(sessionId, kstateJson);
                     }
                 }
             }
@@ -1524,17 +1529,21 @@ function ledgerEgressBlocks(
         const ops = diffBlockSet(prev, current);
         const kstateJson = serializeKstateResidual(ledger.state);
         if (ops.length === 0) {
-            if (current.size > 0 && typeof store.egressBlockLastKstate === "function") {
+            if (typeof store.egressBlockLastKstate === "function") {
                 const lastKstate = store.egressBlockLastKstate(sessionId);
                 if (remintBindingsChangedInResidual(lastKstate, kstateJson)) {
-                    const first = current.entries().next().value as [string, EgressBlockSnapshot] | undefined;
-                    if (first) {
-                        store.egressBlockAppendOps(
-                            sessionId,
-                            [{ type: "U", blockId: first[0], snapshot: first[1] }],
-                            kstateJson,
-                            nowMs,
-                        );
+                    if (current.size > 0) {
+                        const first = current.entries().next().value as [string, EgressBlockSnapshot] | undefined;
+                        if (first) {
+                            store.egressBlockAppendOps(
+                                sessionId,
+                                [{ type: "U", blockId: first[0], snapshot: first[1] }],
+                                kstateJson,
+                                nowMs,
+                            );
+                        }
+                    } else if (typeof store.egressBlockUpdateLatestKstate === "function") {
+                        store.egressBlockUpdateLatestKstate(sessionId, kstateJson);
                     }
                 }
             }
