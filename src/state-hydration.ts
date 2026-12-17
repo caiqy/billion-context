@@ -39,6 +39,11 @@ export function mergeState(parsed: CompressionState): CompressionState {
             : fresh.remintBindings !== undefined
                 ? { remintBindings: fresh.remintBindings }
                 : {}),
+        ...(parsed.remintMultiBindings !== undefined
+            ? { remintMultiBindings: parsed.remintMultiBindings }
+            : fresh.remintMultiBindings !== undefined
+                ? { remintMultiBindings: fresh.remintMultiBindings }
+                : {}),
         ...(parsed.remintProvenance !== undefined
             ? { remintProvenance: parsed.remintProvenance }
             : fresh.remintProvenance !== undefined
@@ -118,6 +123,7 @@ export const COMPRESSION_STATE_FIELDS: readonly (keyof CompressionState)[] = (()
     const probe = createInitialState();
     probe.timestampsHighWaterRefSeq = 0; // conditionally-spread; undefined on a fresh state
     probe.remintBindings = {}; // conditionally-spread; undefined on a fresh state
+    probe.remintMultiBindings = {}; // conditionally-spread; undefined on a fresh state
     probe.remintProvenance = {}; // conditionally-spread; undefined on a fresh state
     return Object.keys(mergeState(probe)) as (keyof CompressionState)[];
 })();

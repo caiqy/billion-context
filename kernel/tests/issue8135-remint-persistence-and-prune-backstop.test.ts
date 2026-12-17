@@ -2002,4 +2002,186 @@ describe("issue #8135: remint persistence across turns & prune signed-lead backs
       );
     }
   });
+
+  it("R5 P1-B: applyRemintBindings and processTurn resolve cloned subsets, mixed pinned arrays, and seated chains identically", () => {
+    const core = createCore();
+    const cfg = defaultConfig(100_000);
+    const makeChainState = () => {
+      const s = createInitialState();
+      s.blocks.push(activeBlock("b1", [HASH_A]));
+      s.remintBindings = { [HASH_A]: `${HASH_A}_1`, [`${HASH_A}_1`]: `${HASH_A}_2` };
+      s.remintProvenance = {
+        [HASH_A]: `v:${HASH_A}_1`,
+        [`${HASH_A}_1`]: `v:${HASH_A}_2`,
+      };
+      s.lastPassIds = [USER0];
+      return s;
+    };
+
+    const s0 = makeChainState();
+    const projectedSingle = applyRemintBindings([user(HASH_A, "a")], s0);
+    assert.deepEqual(projectedSingle.map((m) => m.id), [`${HASH_A}_1`]);
+
+    // 1. Cloned subset [A_1] under { A: A_1, A_1: A_2 } must stay [A_1] in BOTH APIs.
+    const clonedSingle = structuredClone(projectedSingle) as CoreMessage[];
+    assert.deepEqual(applyRemintBindings(clonedSingle, makeChainState()).map((m) => m.id), [`${HASH_A}_1`]);
+    assert.deepEqual(
+      core.processTurn({ messages: structuredClone(projectedSingle) as CoreMessage[], state: makeChainState(), config: cfg, tokenCount: 200 }).resolvedOriginalMessages!.map((m) => m.id),
+      [`${HASH_A}_1`],
+      "processTurn must match applyRemintBindings on cloned [A_1]",
+    );
+
+    // 2. Mixed [raw A, pinned A_1] and [pinned A_1, raw A] stay [A, A_1] / [A_1, A] in BOTH APIs.
+    const pinnedA1 = projectedSingle[0]!;
+    const mixed1 = [user(HASH_A, "raw-a"), pinnedA1];
+    assert.deepEqual(applyRemintBindings(mixed1, makeChainState()).map((m) => m.id), [HASH_A, `${HASH_A}_1`]);
+    assert.deepEqual(
+      core.processTurn({ messages: [user(HASH_A, "raw-a"), pinnedA1], state: makeChainState(), config: cfg, tokenCount: 200 }).resolvedOriginalMessages!.map((m) => m.id),
+      [HASH_A, `${HASH_A}_1`],
+      "processTurn must match applyRemintBindings on [raw A, pinned A_1]",
+    );
+    const mixed2 = [pinnedA1, user(HASH_A, "raw-a")];
+    assert.deepEqual(applyRemintBindings(mixed2, makeChainState()).map((m) => m.id), [`${HASH_A}_1`, HASH_A]);
+    assert.deepEqual(
+      core.processTurn({ messages: [pinnedA1, user(HASH_A, "raw-a")], state: makeChainState(), config: cfg, tokenCount: 200 }).resolvedOriginalMessages!.map((m) => m.id),
+      [`${HASH_A}_1`, HASH_A],
+      "processTurn must match applyRemintBindings on [pinned A_1, raw A]",
+    );
+
+    // 3. Cross-entry idempotency: when a genuinely new 3rd copy [A, A_1, A_2]
+    //    arrives in processTurn, it mints [A_1, A_2, A_3] with updated bindings;
+    //    thereafter project(raw), project(clone(project(raw))), and
+    //    processTurn(clone(project(raw))).resolvedOriginalMessages ALL agree!
+    const rawTriple = [user(HASH_A, "0"), user(`${HASH_A}_1`, "1"), user(`${HASH_A}_2`, "2")];
+    const t3 = core.processTurn({ messages: rawTriple, state: makeChainState(), config: cfg, tokenCount: 200 });
+    const projectedRaw = applyRemintBindings(rawTriple, t3.state);
+    const projectedCloned = applyRemintBindings(structuredClone(projectedRaw) as CoreMessage[], t3.state);
+    const processTurnCloned = core.processTurn({
+      messages: structuredClone(projectedRaw) as CoreMessage[],
+      state: t3.state,
+      config: cfg,
+      tokenCount: 200,
+    }).resolvedOriginalMessages!;
+    assert.deepEqual(t3.resolvedOriginalMessages!.map((m) => m.id), [`${HASH_A}_1`, `${HASH_A}_2`, `${HASH_A}_3`]);
+    assert.deepEqual(projectedRaw.map((m) => m.id), [`${HASH_A}_1`, `${HASH_A}_2`, `${HASH_A}_3`]);
+    assert.deepEqual(projectedCloned.map((m) => m.id), [`${HASH_A}_1`, `${HASH_A}_2`, `${HASH_A}_3`]);
+    assert.deepEqual(processTurnCloned.map((m) => m.id), [`${HASH_A}_1`, `${HASH_A}_2`, `${HASH_A}_3`]);
+
+    // 4. Raw pair [A, A_1] shifts identically to [A_1, A_2] in BOTH APIs, and
+    //    project(raw) === project(clone(project(raw))) === processTurn(clone(project(raw))).
+    const rawPair = [user(HASH_A, "0"), user(`${HASH_A}_1`, "1")];
+    const projPair = applyRemintBindings(rawPair, makeChainState());
+    assert.deepEqual(projPair.map((m) => m.id), [`${HASH_A}_1`, `${HASH_A}_2`]);
+    assert.deepEqual(applyRemintBindings(structuredClone(projPair) as CoreMessage[], makeChainState()).map((m) => m.id), [`${HASH_A}_1`, `${HASH_A}_2`]);
+    assert.deepEqual(
+      core.processTurn({ messages: rawPair, state: makeChainState(), config: cfg, tokenCount: 200 }).resolvedOriginalMessages!.map((m) => m.id),
+      [`${HASH_A}_1`, `${HASH_A}_2`],
+      "processTurn must match applyRemintBindings on raw pair [A, A_1]",
+    );
+    assert.deepEqual(
+      core.processTurn({ messages: structuredClone(projPair) as CoreMessage[], state: makeChainState(), config: cfg, tokenCount: 200 }).resolvedOriginalMessages!.map((m) => m.id),
+      [`${HASH_A}_1`, `${HASH_A}_2`],
+      "processTurn must match applyRemintBindings on cloned projected pair [A_1, A_2]",
+    );
+  });
+
+  it("R5 P1-C: echoed prefix consumes prior quota so same-turn trailing multipart duplicate survives, and multi-occurrence inputs never oscillate across 4 turns + cold restart", () => {
+    const core = createCore();
+    const cfg = defaultConfig(100_000);
+
+    // Counterexample 1: b1 = [A, A#p1, B, C], prior = [U, A, A#p1, B, C, X],
+    // incoming = [U, A, A#p1, B, C, X, A, A#p1, D] -> trailing [A, A#p1] MUST mint [A_1, A_1#p1] and stay visible!
+    const sEcho = createInitialState();
+    const idD = "h_0000000000300004";
+    const idX = "h_0000000000300005";
+    sEcho.blocks.push(activeBlock("b1", [HASH_A, `${HASH_A}#p1`, HASH_B, HASH_C]));
+    [USER0, HASH_A, `${HASH_A}#p1`, HASH_B, HASH_C, idX].forEach((id, i) => {
+      const ref = `m${String(i + 1).padStart(5, "0")}`;
+      sEcho.messageRefs.byRaw[id] = ref;
+      sEcho.messageRefs.byRef[ref] = id;
+    });
+    sEcho.lastPassIds = [USER0, HASH_A, `${HASH_A}#p1`, HASH_B, HASH_C, idX];
+    const echoIncoming: CoreMessage[] = [
+      user(USER0, "u"),
+      { id: HASH_A, role: "assistant", contentType: "text", text: "a-head" },
+      { id: `${HASH_A}#p1`, role: "assistant", contentType: "tool-call", text: "a-part" },
+      user(HASH_B, "b"),
+      { id: HASH_C, role: "assistant", contentType: "text", text: "c" },
+      user(idX, "x"),
+      { id: HASH_A, role: "assistant", contentType: "text", text: "a-head" },
+      { id: `${HASH_A}#p1`, role: "assistant", contentType: "tool-call", text: "a-part" },
+      user(idD, "d"),
+    ];
+    const echoTurn = core.processTurn({ messages: echoIncoming, state: sEcho, config: cfg, tokenCount: 800 });
+    assert.deepEqual(
+      echoTurn.resolvedOriginalMessages!.map((m) => m.id),
+      [USER0, HASH_A, `${HASH_A}#p1`, HASH_B, HASH_C, idX, `${HASH_A}_1`, `${HASH_A}_1#p1`, idD],
+      "echoed prefix must consume prior quota so trailing new multipart copy mints [A_1, A_1#p1]",
+    );
+    assert.ok(echoTurn.messages.some((m) => m.id === `${HASH_A}_1`), "A_1 must remain visible on wire");
+    assert.ok(echoTurn.messages.some((m) => m.id === `${HASH_A}_1#p1`), "A_1#p1 must remain visible on wire");
+
+    // Counterexample 2a: repeated multipart [U, A, A#p1, A, A#p1, X] across 4 consecutive turns + cold restart.
+    let sMulti = createInitialState();
+    sMulti.blocks.push(activeBlock("b1", [HASH_A, `${HASH_A}#p1`]));
+    sMulti.lastPassIds = [USER0, HASH_B];
+    const multiInput: CoreMessage[] = [
+      user(USER0, "u"),
+      { id: HASH_A, role: "assistant", contentType: "text", text: "p1-head" },
+      { id: `${HASH_A}#p1`, role: "assistant", contentType: "tool-call", text: "p1-tail" },
+      { id: HASH_A, role: "assistant", contentType: "text", text: "p2-head" },
+      { id: `${HASH_A}#p1`, role: "assistant", contentType: "tool-call", text: "p2-tail" },
+      user(HASH_B, "x"),
+    ];
+    const expectedMulti = [USER0, `${HASH_A}_1`, `${HASH_A}_1#p1`, `${HASH_A}_2`, `${HASH_A}_2#p1`, HASH_B];
+    for (let turn = 1; turn <= 4; turn++) {
+      const res = core.processTurn({ messages: multiInput, state: sMulti, config: cfg, tokenCount: 600 });
+      assert.deepEqual(res.resolvedOriginalMessages!.map((m) => m.id), expectedMulti, `turn ${turn} must NOT oscillate`);
+      assert.deepEqual(applyRemintBindings(multiInput, res.state).map((m) => m.id), expectedMulti, `turn ${turn} applyRemintBindings must match processTurn`);
+      sMulti = res.state;
+    }
+    const coldMulti = { ...sMulti, lastPassIds: undefined };
+    const afterColdMulti = core.processTurn({ messages: multiInput, state: coldMulti, config: cfg, tokenCount: 600 });
+    assert.deepEqual(afterColdMulti.resolvedOriginalMessages!.map((m) => m.id), expectedMulti, "cold restart must preserve multi-occurrence ids without oscillation");
+
+    // Counterexample 2b: triple bare [A, A, A] across 4 consecutive turns + cold restart.
+    let sTriple = createInitialState();
+    sTriple.blocks.push(activeBlock("b1", [HASH_A]));
+    sTriple.lastPassIds = [USER0];
+    const tripleInput: CoreMessage[] = [user(HASH_A, "0"), user(HASH_A, "1"), user(HASH_A, "2")];
+    const expectedTriple = [`${HASH_A}_1`, `${HASH_A}_2`, `${HASH_A}_3`];
+    for (let turn = 1; turn <= 4; turn++) {
+      const res = core.processTurn({ messages: tripleInput, state: sTriple, config: cfg, tokenCount: 400 });
+      assert.deepEqual(res.resolvedOriginalMessages!.map((m) => m.id), expectedTriple, `[A,A,A] turn ${turn} must stay [A_1,A_2,A_3]`);
+      assert.deepEqual(applyRemintBindings(tripleInput, res.state).map((m) => m.id), expectedTriple, `[A,A,A] turn ${turn} applyRemintBindings must match`);
+      sTriple = res.state;
+    }
+    const afterColdTriple = core.processTurn({
+      messages: tripleInput,
+      state: { ...sTriple, lastPassIds: undefined },
+      config: cfg,
+      tokenCount: 400,
+    });
+    assert.deepEqual(afterColdTriple.resolvedOriginalMessages!.map((m) => m.id), expectedTriple, "[A,A,A] cold restart must stay [A_1,A_2,A_3]");
+  });
+
+  it("R5 P2-C: applyRemintBindings runs in linear O(N) time on a 4,000-link single-root chain", () => {
+    const N = 4_000;
+    const chainState = createInitialState();
+    const bindings: Record<string, string> = {};
+    const msgs: CoreMessage[] = [];
+    for (let i = 0; i < N; i++) {
+      const raw = i === 0 ? HASH_A : `${HASH_A}_${i}`;
+      const target = `${HASH_A}_${i + 1}`;
+      bindings[raw] = target;
+      msgs.push(user(raw, `m-${i}`));
+    }
+    chainState.remintBindings = bindings;
+    const t0 = performance.now();
+    const out = applyRemintBindings(msgs, chainState);
+    const elapsedMs = performance.now() - t0;
+    assert.equal(out[0]!.id, `${HASH_A}_1`);
+    assert.equal(out[N - 1]!.id, `${HASH_A}_${N}`);
+    assert.ok(elapsedMs < 250, `4,000-link chain projection took ${elapsedMs.toFixed(1)}ms (expected O(N) < 250ms)`);
+  });
 });

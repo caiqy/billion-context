@@ -454,6 +454,13 @@ export interface CompressionState {
    *  without ref churn or Turn N+1 prune collisions. Conditionally present
    *  only when a turn actually remints an id. */
   remintBindings?: Record<string, string>;
+  /** P1-C: ordered per-occurrence target list for a `rawBase` that was reminted
+   *  multiple times in a single pass (e.g. `[U, A, A#p1, A, A#p1, X]` or
+   *  `[A, A, A]`). `remintBindings[rawBase]` continues to hold occurrence #0
+   *  for full backward compatibility; `remintMultiBindings` is only populated
+   *  when a `rawBase` has >= 2 reminted occurrences so subsequent turns and
+   *  cold restarts never oscillate `[A_1, A_2] <-> [A_1, A_3]`. */
+  remintMultiBindings?: Record<string, string[]>;
   /** P0-A / P0-B / P2-B: per-source provenance for `remintBindings`.
    *  - `"v:<targetBase>"`: binding was cleanly minted by Pass B or verified
    *    clean on a warm pass without double-mint evidence — immune to

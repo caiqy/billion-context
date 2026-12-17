@@ -149,6 +149,13 @@ export function syncBlocks(
     ...(state.remintBindings !== undefined
         ? { remintBindings: { ...state.remintBindings } }
         : {}),
+    ...(state.remintMultiBindings !== undefined
+        ? {
+            remintMultiBindings: Object.fromEntries(
+              Object.entries(state.remintMultiBindings).map(([k, v]) => [k, [...v]]),
+            ),
+          }
+        : {}),
     ...(state.remintProvenance !== undefined
         ? { remintProvenance: { ...state.remintProvenance } }
         : {}),

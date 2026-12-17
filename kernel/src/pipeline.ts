@@ -41,6 +41,7 @@ export interface NodeEffects {
   postRemintMessages?: CoreMessage[];
   postRemintIds?: string[];
   remintBindings?: Record<string, string>;
+  remintMultiBindings?: Record<string, string[]>;
   remintProvenance?: Record<string, string>;
   reconcileRan?: boolean;
   readonly [key: string]: unknown;

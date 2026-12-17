@@ -19,7 +19,10 @@ function clusterRoot(id: string): string | null {
   return m ? `h_${m[1]}` : null;
 }
 
-function bindingsSignature(bindings: Record<string, string>): string {
+function bindingsSignature(
+  bindings: Record<string, string>,
+  multiBindings?: Record<string, string[]>,
+): string {
   const keys = Object.keys(bindings);
   if (keys.length === 0) return "";
   keys.sort();
@@ -29,6 +32,18 @@ function bindingsSignature(bindings: Record<string, string>): string {
     if (i > 0) out += ";";
     out += `${k}=${bindings[k]!}`;
   }
+  if (multiBindings) {
+    const mKeys = Object.keys(multiBindings);
+    if (mKeys.length > 0) {
+      mKeys.sort();
+      out += "|";
+      for (let i = 0; i < mKeys.length; i++) {
+        const k = mKeys[i]!;
+        if (i > 0) out += ";";
+        out += `${k}=[${multiBindings[k]!.join(",")}]`;
+      }
+    }
+  }
   return out;
 }
 
@@ -36,9 +51,10 @@ function markResolvedProjection(
   messages: CoreMessage[],
   bindings: Record<string, string> | undefined,
   touchedIndices?: ReadonlySet<number>,
+  multiBindings?: Record<string, string[]>,
 ): void {
   if (!bindings) return;
-  const sig = bindingsSignature(bindings);
+  const sig = bindingsSignature(bindings, multiBindings);
   if (sig.length === 0) return;
   RESOLVED_ARRAY_SIG.set(messages, sig);
   if (touchedIndices) {
@@ -77,7 +93,57 @@ function reasoningCompanionWillBePruned(
 export interface RemintResult {
   messages: CoreMessage[];
   bindings: Record<string, string> | undefined;
+  multiBindings?: Record<string, string[]> | undefined;
   provenance?: Record<string, string> | undefined;
+}
+
+interface LogicalInstance {
+  rawBase: string;
+  indices: number[];
+  tails: string[];
+  seenTails: Set<string>;
+  lastIdx: number;
+}
+
+/** Shared per-occurrence partitioning (P1-B / P1-C): groups multi-part siblings
+ *  (both `A#0`/`A#1` and un-suffixed head `A` + `A#p1`) into ONE LogicalInstance,
+ *  starting a fresh LogicalInstance whenever a tail repeats or a bare head
+ *  appears after a gap. Used identically by `applyRemintBindings` and
+ *  `remintCoveredLiveIdsWithBindings`. */
+function partitionLogicalInstances(
+  messages: readonly CoreMessage[],
+  idxs: readonly number[],
+): LogicalInstance[] {
+  const instances: LogicalInstance[] = [];
+  const openByRawBase = new Map<string, LogicalInstance>();
+  for (const i of idxs) {
+    const id = messages[i]!.id;
+    const rawBase = baseIdOf(id);
+    const hash = id.indexOf("#");
+    const tail = hash > 0 ? id.slice(hash) : "";
+    const existing = openByRawBase.get(rawBase);
+    const startsNewInstance =
+      existing === undefined ||
+      existing.seenTails.has(tail) ||
+      (tail === "" && existing.lastIdx !== i - 1);
+    if (startsNewInstance) {
+      const inst: LogicalInstance = {
+        rawBase,
+        indices: [i],
+        tails: [tail],
+        seenTails: new Set([tail]),
+        lastIdx: i,
+      };
+      instances.push(inst);
+      openByRawBase.set(rawBase, inst);
+    } else {
+      existing.indices.push(i);
+      existing.tails.push(tail);
+      existing.seenTails.add(tail);
+      existing.lastIdx = i;
+    }
+  }
+  return instances;
 }
 
 function isProvenanceVerified(
@@ -106,15 +172,25 @@ function bindingSlotOrder(base: string, root: string): number {
   return Number.MAX_SAFE_INTEGER;
 }
 
+interface BindingMovability {
+  /** Keys that can shift read-only without minting a new target (`applyRemintBindings`). */
+  movable: Set<string>;
+  /** Keys whose upstream chain origin is missing or pinned (`structuredClone([A_1])`
+   *  under `{ A: A_1, A_1: A_2 }`) — already-projected subsets that MUST stay seated. */
+  chainOriginBlocked: Set<string>;
+  /** Keys blocked by a WeakMap-pinned target (`[raw A, pinned A_1]`) — MUST stay seated. */
+  pinBlocked: Set<string>;
+}
+
 /** Determine which rawBase keys in `bindings` can safely advance to their
  *  targetBase without colliding with an already-seated or pinned target in
- *  `presentBases` (P1-A: pinned WeakMap-resolved elements never move and
- *  block upstream keys from shifting on top of them). */
-function computeMovableBindingKeys(
+ *  `presentBases` (P1-A / P1-B / P2-C: shared between `applyRemintBindings`
+ *  and `remintCoveredLiveIdsWithBindings`, with O(N) path-compressed memoization). */
+function analyzeBindingMovability(
   bindings: Record<string, string>,
   presentBases: ReadonlySet<string>,
   pinnedBases: ReadonlySet<string> = new Set(),
-): Set<string> {
+): BindingMovability {
   const byRoot = new Map<string, Array<[string, string]>>();
   for (const [rawBase, targetBase] of Object.entries(bindings)) {
     if (targetBase === rawBase) continue;
@@ -124,6 +200,8 @@ function computeMovableBindingKeys(
     else byRoot.set(root, [[rawBase, targetBase]]);
   }
   const movable = new Set<string>();
+  const chainOriginBlocked = new Set<string>();
+  const pinBlocked = new Set<string>();
   for (const [root, list] of byRoot) {
     // P1-3: if a binding key `rawBase` is ALSO the target of an earlier link in
     // the same root chain (`prev -> rawBase -> targetBase`), it may only shift
@@ -135,16 +213,35 @@ function computeMovableBindingKeys(
     for (const [rawBase, targetBase] of list) {
       sourceOfTarget.set(targetBase, rawBase);
     }
+    // P2-C: path-compressed memoization keeps upstream chain-origin checks O(N)
+    // even on 4,000-link single-root binding chains (previously O(N^2) ~908ms).
+    const originMemo = new Map<string, boolean>();
     const chainOriginPresent = (rawBase: string): boolean => {
-      let cur = rawBase;
+      const cached = originMemo.get(rawBase);
+      if (cached !== undefined) return cached;
+      const path: string[] = [];
       const visited = new Set<string>();
-      while (sourceOfTarget.has(cur) && !visited.has(cur)) {
+      let cur = rawBase;
+      let ok = true;
+      while (sourceOfTarget.has(cur)) {
+        const memoHit = originMemo.get(cur);
+        if (memoHit !== undefined) {
+          ok = memoHit;
+          break;
+        }
+        if (visited.has(cur)) break;
         visited.add(cur);
+        path.push(cur);
         const prev = sourceOfTarget.get(cur)!;
-        if (!presentBases.has(prev) || pinnedBases.has(prev)) return false;
+        if (!presentBases.has(prev) || pinnedBases.has(prev)) {
+          ok = false;
+          break;
+        }
         cur = prev;
       }
-      return true;
+      for (const node of path) originMemo.set(node, ok);
+      originMemo.set(rawBase, ok);
+      return ok;
     };
     list.sort(
       (a, b) => bindingSlotOrder(b[0], root) - bindingSlotOrder(a[0], root),
@@ -152,14 +249,28 @@ function computeMovableBindingKeys(
     for (const [rawBase, targetBase] of list) {
       if (!presentBases.has(rawBase)) continue;
       if (pinnedBases.has(rawBase)) continue;
-      if (pinnedBases.has(targetBase)) continue;
-      if (!chainOriginPresent(rawBase)) continue;
+      if (pinnedBases.has(targetBase) || pinBlocked.has(targetBase)) {
+        pinBlocked.add(rawBase);
+        continue;
+      }
+      if (!chainOriginPresent(rawBase)) {
+        chainOriginBlocked.add(rawBase);
+        continue;
+      }
       if (!presentBases.has(targetBase) || movable.has(targetBase)) {
         movable.add(rawBase);
       }
     }
   }
-  return movable;
+  return { movable, chainOriginBlocked, pinBlocked };
+}
+
+function computeMovableBindingKeys(
+  bindings: Record<string, string>,
+  presentBases: ReadonlySet<string>,
+  pinnedBases: ReadonlySet<string> = new Set(),
+): Set<string> {
+  return analyzeBindingMovability(bindings, presentBases, pinnedBases).movable;
 }
 
 interface LogicalPoint {
@@ -179,7 +290,7 @@ interface LogicalPoint {
  *  compact segment. Ties prefer earlier `startIdx`. */
 function findBestOrderedChain(
   pts: LogicalPoint[],
-  unknownPrefix: Int32Array,
+  unknownBetween: (lo: number, hi: number) => number,
 ): LogicalPoint[] {
   const n = pts.length;
   if (n === 0) return [];
@@ -190,8 +301,7 @@ function findBestOrderedChain(
   for (let i = 1; i <= n; i++) {
     const split =
       i === n ||
-      unknownPrefix[pts[i]!.startIdx]! - unknownPrefix[pts[i - 1]!.endIdx + 1]! >
-        2;
+      unknownBetween(pts[i - 1]!.endIdx + 1, pts[i]!.startIdx) > 2;
     if (!split) continue;
     const seg = pts.slice(segStart, i);
     segStart = i;
@@ -362,24 +472,69 @@ function collectHistoricalEchoIndices(
     return { echoedIndices: echoed, selfHealIndices: selfHeal };
   }
 
-  // P2-6 / P2-1: cache unknown-prefix arrays by maxRef so blocks sharing the
-  // same maxRef (especially maxRef===null) never rescan `messages`, and
-  // pre-filter every block via the O(|block|) inverted index `incomingByBase`.
-  const unknownPrefixCache = new Map<number | null, Int32Array>();
-  const getUnknownPrefix = (maxRef: number | null): Int32Array => {
-    const cached = unknownPrefixCache.get(maxRef);
-    if (cached !== undefined) return cached;
-    const prefix = new Int32Array(n + 1);
-    for (let i = 0; i < n; i++) {
-      const ri = incomingRefSeq[i];
-      const knownHistorical =
-        allCandidateCoveredBases.has(incomingBases[i]!) ||
-        prior.has(messages[i]!.id) ||
-        (ri !== null && ri !== undefined && (maxRef === null || ri <= maxRef));
-      prefix[i + 1] = prefix[i]! + (knownHistorical ? 0 : 1);
+  // P2-6 / P2-1 / P2-C: precompute one base `alwaysUnknownPrefix` plus a
+  // sparse sorted list of ref-bearing non-covered/non-prior indices so even
+  // hundreds of blocks with distinct `maxRef` thresholds stay bounded in memory
+  // (at most 32 cached Int32Arrays; beyond that, exact binary search over the
+  // sparse list).
+  const alwaysUnknownPrefix = new Int32Array(n + 1);
+  const sparseUnknownRefIdxs: number[] = [];
+  const sparseUnknownRefSeqs: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const baseKnown =
+      allCandidateCoveredBases.has(incomingBases[i]!) ||
+      prior.has(messages[i]!.id);
+    const ri = incomingRefSeq[i];
+    if (baseKnown) {
+      alwaysUnknownPrefix[i + 1] = alwaysUnknownPrefix[i]!;
+    } else if (ri === null || ri === undefined) {
+      alwaysUnknownPrefix[i + 1] = alwaysUnknownPrefix[i]! + 1;
+    } else {
+      alwaysUnknownPrefix[i + 1] = alwaysUnknownPrefix[i]!;
+      sparseUnknownRefIdxs.push(i);
+      sparseUnknownRefSeqs.push(ri);
     }
-    unknownPrefixCache.set(maxRef, prefix);
-    return prefix;
+  }
+  const UNKNOWN_PREFIX_CACHE_CAP = 32;
+  const unknownPrefixCache = new Map<number | null, Int32Array>();
+  const getUnknownBetween = (
+    maxRef: number | null,
+  ): ((lo: number, hi: number) => number) => {
+    if (maxRef === null || sparseUnknownRefIdxs.length === 0) {
+      return (lo, hi) => alwaysUnknownPrefix[hi]! - alwaysUnknownPrefix[lo]!;
+    }
+    let cached = unknownPrefixCache.get(maxRef);
+    if (cached === undefined && unknownPrefixCache.size < UNKNOWN_PREFIX_CACHE_CAP) {
+      cached = new Int32Array(alwaysUnknownPrefix);
+      let extra = 0;
+      let sp = 0;
+      for (let i = 0; i < n; i++) {
+        if (sp < sparseUnknownRefIdxs.length && sparseUnknownRefIdxs[sp] === i) {
+          if (sparseUnknownRefSeqs[sp]! > maxRef) extra++;
+          sp++;
+        }
+        cached[i + 1] = cached[i + 1]! + extra;
+      }
+      unknownPrefixCache.set(maxRef, cached);
+    }
+    if (cached !== undefined) {
+      const prefix = cached;
+      return (lo, hi) => prefix[hi]! - prefix[lo]!;
+    }
+    return (lo, hi) => {
+      let count = alwaysUnknownPrefix[hi]! - alwaysUnknownPrefix[lo]!;
+      let l = 0;
+      let r = sparseUnknownRefIdxs.length;
+      while (l < r) {
+        const mid = (l + r) >>> 1;
+        if (sparseUnknownRefIdxs[mid]! < lo) l = mid + 1;
+        else r = mid;
+      }
+      for (let p = l; p < sparseUnknownRefIdxs.length && sparseUnknownRefIdxs[p]! < hi; p++) {
+        if (sparseUnknownRefSeqs[p]! > maxRef) count++;
+      }
+      return count;
+    };
   };
 
   const analyzeBlock = (desc: BlockDescriptor, minDistinctHits: number) => {
@@ -428,8 +583,8 @@ function collectHistoricalEchoIndices(
     }
     if (pts.length < minDistinctHits) return null;
 
-    const unknownPrefix = getUnknownPrefix(maxRef);
-    const chain = findBestOrderedChain(pts, unknownPrefix);
+    const unknownBetween = getUnknownBetween(maxRef);
+    const chain = findBestOrderedChain(pts, unknownBetween);
     if (chain.length < minDistinctHits) return null;
     const firstIdx = chain[0]!.startIdx;
     const lastIdx = chain[chain.length - 1]!.endIdx;
@@ -559,8 +714,8 @@ function collectHistoricalEchoIndices(
       totalIndicesInChain,
       hasEarlierOrPrefixPosition,
       hasLaterRefAnchor,
-      unknownBeforeFirst: unknownPrefix[firstIdx]!,
-      unknownInsideChain: unknownPrefix[lastIdx + 1]! - unknownPrefix[firstIdx]!,
+      unknownBeforeFirst: unknownBetween(0, firstIdx),
+      unknownInsideChain: unknownBetween(firstIdx, lastIdx + 1),
       protectedSelfHealPoints,
     };
   };
@@ -663,8 +818,9 @@ export function applyRemintBindings(
   state: CompressionState,
 ): CoreMessage[] {
   const bindings = state.remintBindings;
+  const multiBindings = state.remintMultiBindings;
   if (!bindings) return messages;
-  const sig = bindingsSignature(bindings);
+  const sig = bindingsSignature(bindings, multiBindings);
   if (sig.length === 0) return messages;
   if (RESOLVED_ARRAY_SIG.get(messages) === sig) return messages;
 
@@ -683,10 +839,43 @@ export function applyRemintBindings(
     exactIdCounts.set(m.id, (exactIdCounts.get(m.id) ?? 0) + 1);
   }
 
-  const coveredBases = new Set<string>();
-  for (const id of coveredMessageIds(state)) coveredBases.add(baseIdOf(id));
-
   const movable = computeMovableBindingKeys(bindings, presentBases, pinnedBases);
+
+  // P1-B / P1-C: resolve multi-occurrence targets per LogicalInstance when
+  // `state.remintMultiBindings` records >= 2 occurrences for a movable rawBase.
+  const multiTargetByIndex = new Map<number, string>();
+  if (multiBindings) {
+    const idxsByRawBase = new Map<string, number[]>();
+    for (let i = 0; i < messages.length; i++) {
+      const rb = baseIdOf(messages[i]!.id);
+      if (!Object.prototype.hasOwnProperty.call(multiBindings, rb)) continue;
+      if (!movable.has(rb)) continue;
+      const list = idxsByRawBase.get(rb);
+      if (list) list.push(i);
+      else idxsByRawBase.set(rb, [i]);
+    }
+    for (const [rb, idxs] of idxsByRawBase) {
+      const targets = multiBindings[rb];
+      if (!targets || targets.length < 2) continue;
+      const insts = partitionLogicalInstances(messages, idxs).filter(
+        (inst) => !inst.indices.some((idx) => RESOLVED_MESSAGE_SIG.get(messages[idx]!) === sig),
+      );
+      if (insts.length < 2) continue;
+      const canUseAll = targets.every(
+        (t) => !pinnedBases.has(t) && (!presentBases.has(t) || movable.has(t)),
+      );
+      if (!canUseAll) continue;
+      const assignCount = Math.min(insts.length, targets.length);
+      const startInst = insts.length - assignCount;
+      for (let k = 0; k < assignCount; k++) {
+        const inst = insts[startInst + k]!;
+        const target = targets[k]!;
+        for (const idx of inst.indices) {
+          multiTargetByIndex.set(idx, target);
+        }
+      }
+    }
+  }
 
   // Track occupied full ids among non-moving messages to guarantee zero
   // duplicate full ids introduced by projection (P1-A / P1-3 invariant).
@@ -695,9 +884,12 @@ export function applyRemintBindings(
     const m = messages[i]!;
     const rawBase = baseIdOf(m.id);
     const isPinned = RESOLVED_MESSAGE_SIG.get(m) === sig;
+    const isMultiAssigned = multiTargetByIndex.has(i);
     const isPrefixDuplicate =
-      (exactIdCounts.get(m.id) ?? 0) > 1 && exactIdLastIndex.get(m.id) !== i;
-    if (isPinned || isPrefixDuplicate || !movable.has(rawBase)) {
+      !isMultiAssigned &&
+      (exactIdCounts.get(m.id) ?? 0) > 1 &&
+      exactIdLastIndex.get(m.id) !== i;
+    if (isPinned || (!isMultiAssigned && (isPrefixDuplicate || !movable.has(rawBase)))) {
       finalOccupiedFullIds.add(m.id);
     }
   }
@@ -707,17 +899,24 @@ export function applyRemintBindings(
   const out = messages.map((m, idx) => {
     if (RESOLVED_MESSAGE_SIG.get(m) === sig) return m;
     const rawBase = baseIdOf(m.id);
-    if (!movable.has(rawBase)) return m;
-    const targetBase = bindings[rawBase];
-    if (!targetBase || targetBase === rawBase) return m;
-    // P1-A / P1-3: when the exact same raw id appears multiple times (e.g.
-    // historical prefix echo(es) + trailing live duplicate `[A, A, A]`), keep
-    // earlier occurrences bare and project only the trailing occurrence.
-    if (
-      (exactIdCounts.get(m.id) ?? 0) > 1 &&
-      exactIdLastIndex.get(m.id) !== idx
-    ) {
-      return m;
+    const multiTarget = multiTargetByIndex.get(idx);
+    let targetBase: string | undefined;
+    if (multiTarget !== undefined) {
+      targetBase = multiTarget;
+    } else {
+      if (!movable.has(rawBase)) return m;
+      targetBase = bindings[rawBase];
+      if (!targetBase || targetBase === rawBase) return m;
+      // P1-A / P1-3: when the exact same raw id appears multiple times (e.g.
+      // historical prefix echo(es) + trailing live duplicate `[A, A, A]`) and
+      // no multi-binding exists, keep earlier occurrences bare and project only
+      // the trailing occurrence.
+      if (
+        (exactIdCounts.get(m.id) ?? 0) > 1 &&
+        exactIdLastIndex.get(m.id) !== idx
+      ) {
+        return m;
+      }
     }
     const hash = m.id.indexOf("#");
     const tail = hash > 0 ? m.id.slice(hash) : "";
@@ -731,7 +930,7 @@ export function applyRemintBindings(
     return { ...m, id: projectedId };
   });
   if (!changed) return messages;
-  markResolvedProjection(out, bindings, touched);
+  markResolvedProjection(out, bindings, touched, multiBindings);
   return out;
 }
 
@@ -749,17 +948,25 @@ export function remintCoveredLiveIdsWithBindings(
     }
   }
   const prevBindings = state.remintBindings;
+  const prevMultiBindings = state.remintMultiBindings;
   const prevProvenance = state.remintProvenance;
-  const prevSig = prevBindings ? bindingsSignature(prevBindings) : "";
+  const prevSig = prevBindings
+    ? bindingsSignature(prevBindings, prevMultiBindings)
+    : "";
   const hasAnyPrevBinding = prevSig.length > 0;
   if (coveredBases.size === 0 && inactiveBases.size === 0 && !hasAnyPrevBinding) {
-    return { messages, bindings: undefined, provenance: undefined };
+    return { messages, bindings: undefined, multiBindings: undefined, provenance: undefined };
   }
 
   // Idempotency guard (P1-A): if the caller fed an already-resolved view from
   // this exact binding snapshot back into processTurn, return it verbatim.
   if (hasAnyPrevBinding && RESOLVED_ARRAY_SIG.get(messages) === prevSig) {
-    return { messages, bindings: prevBindings, provenance: prevProvenance };
+    return {
+      messages,
+      bindings: prevBindings,
+      multiBindings: prevMultiBindings,
+      provenance: prevProvenance,
+    };
   }
 
   const hasPriorPass = state.lastPassIds !== undefined;
@@ -768,7 +975,7 @@ export function remintCoveredLiveIdsWithBindings(
     coveredBases.size > 0 &&
     Object.keys(state.messageRefs.byRaw).length > 0;
   if (!hasPriorPass && !hasAnyPrevBinding && !hasColdLedgerRefs) {
-    return { messages, bindings: undefined, provenance: undefined };
+    return { messages, bindings: undefined, multiBindings: undefined, provenance: undefined };
   }
   const prior = new Set(state.lastPassIds ?? []);
   const priorCounts = new Map<string, number>();
@@ -910,7 +1117,32 @@ export function remintCoveredLiveIdsWithBindings(
   }
 
   const presentBases = new Set<string>();
-  for (const m of messages) presentBases.add(baseIdOf(m.id));
+  const pinnedBases = new Set<string>();
+  for (const m of messages) {
+    const b = baseIdOf(m.id);
+    presentBases.add(b);
+    if (hasAnyPrevBinding && RESOLVED_MESSAGE_SIG.get(m) === prevSig) {
+      pinnedBases.add(b);
+    }
+  }
+  // P1-B: share the EXACT same chain-origin & pin-blocking contract with
+  // `applyRemintBindings` so cloned subsets (`structuredClone([A_1])`) and
+  // mixed `[raw A, pinned A_1]` resolve identically across `applyRemintBindings`
+  // and `processTurn`, while genuinely new unpinned identical messages (e.g.
+  // Turn 2 `[U, A, A_1]` under `{ A: A_1 }`) still displace cleanly and mint
+  // only the new instance in Pass B.
+  const passAMovability =
+    prevBindings !== undefined
+      ? analyzeBindingMovability(prevBindings, presentBases, pinnedBases)
+      : {
+          movable: new Set<string>(),
+          chainOriginBlocked: new Set<string>(),
+          pinBlocked: new Set<string>(),
+        };
+  const passASeatedBlocked = new Set<string>([
+    ...passAMovability.chainOriginBlocked,
+    ...passAMovability.pinBlocked,
+  ]);
 
   const groups = new Map<string, number[]>();
   for (let i = 0; i < messages.length; i++) {
@@ -939,8 +1171,10 @@ export function remintCoveredLiveIdsWithBindings(
 
   const next = [...messages];
   const nextBindings: Record<string, string> = {};
+  const nextMultiBindings: Record<string, string[]> = {};
   const nextProvenance: Record<string, string> = {};
   const revokedRawBases = new Set<string>();
+  const deferredSeatedKeys = new Set<string>();
   const touchedIndices = new Set<number>();
   let changed = false;
 
@@ -957,49 +1191,8 @@ export function remintCoveredLiveIdsWithBindings(
     const usedTargets = new Set<string>();
     const usedFullIds = new Set<string>();
 
-    // P1-3 / P1-4: partition this root cluster into ordered per-occurrence
-    // logical instances. Parts of the same multi-part message (both `A#0`/`A#1`
-    // and real host un-suffixed head `A` + `A#p1`) belong to ONE LogicalInstance,
-    // while a repeated occurrence of the same `rawBase` (seen tail repeated or
-    // new bare head after a gap) starts a fresh LogicalInstance so `[U, A, A#p1,
-    // A, A#p1, X]` and `[A, A, A]` assign atomic per-occurrence ids without
-    // cross-occurrence leakage or `A_2` / `A_3#p1` splits.
-    interface LogicalInstance {
-      rawBase: string;
-      indices: number[];
-      tails: string[];
-      seenTails: Set<string>;
-      lastIdx: number;
-    }
-    const instances: LogicalInstance[] = [];
-    const openByRawBase = new Map<string, LogicalInstance>();
-    for (const i of idxs) {
-      const id = messages[i]!.id;
-      const rawBase = baseIdOf(id);
-      const hash = id.indexOf("#");
-      const tail = hash > 0 ? id.slice(hash) : "";
-      const existing = openByRawBase.get(rawBase);
-      const startsNewInstance =
-        existing === undefined ||
-        existing.seenTails.has(tail) ||
-        (tail === "" && existing.lastIdx !== i - 1);
-      if (startsNewInstance) {
-        const inst: LogicalInstance = {
-          rawBase,
-          indices: [i],
-          tails: [tail],
-          seenTails: new Set([tail]),
-          lastIdx: i,
-        };
-        instances.push(inst);
-        openByRawBase.set(rawBase, inst);
-      } else {
-        existing.indices.push(i);
-        existing.tails.push(tail);
-        existing.seenTails.add(tail);
-        existing.lastIdx = i;
-      }
-    }
+    // P1-3 / P1-4 / P1-B / P1-C: shared per-occurrence partitioning.
+    const instances = partitionLogicalInstances(messages, idxs);
     const instanceCountByRawBase = new Map<string, number>();
     const lastInstanceIdxByRawBase = new Map<string, number>();
     for (let u = 0; u < instances.length; u++) {
@@ -1007,6 +1200,22 @@ export function remintCoveredLiveIdsWithBindings(
       instanceCountByRawBase.set(rb, (instanceCountByRawBase.get(rb) ?? 0) + 1);
       lastInstanceIdxByRawBase.set(rb, u);
     }
+    const assignedTargetsByRawBase = new Map<string, string[]>();
+    const recordAssignedTarget = (
+      rawBase: string,
+      targetBase: string,
+      verified: boolean,
+    ): void => {
+      const list = assignedTargetsByRawBase.get(rawBase);
+      if (list) list.push(targetBase);
+      else assignedTargetsByRawBase.set(rawBase, [targetBase]);
+      if (nextBindings[rawBase] === undefined) {
+        nextBindings[rawBase] = targetBase;
+        nextProvenance[rawBase] = verified
+          ? `v:${targetBase}`
+          : `a:${targetBase}`;
+      }
+    };
 
     // Pass A (#8135 / P0-A / P1-A / P1-B / P1-C): deterministically replay
     // established remint bindings per logical occurrence instance.
@@ -1014,6 +1223,13 @@ export function remintCoveredLiveIdsWithBindings(
       const prevKeys = new Set<string>(prevGroupBindings.map((entry) => entry[0]));
       const prevTargets = prevGroupBindings.map((entry) => entry[1]);
       const prevTargetSet = new Set<string>(prevTargets);
+      if (prevMultiBindings) {
+        for (const [rb] of prevGroupBindings) {
+          for (const mt of prevMultiBindings[rb] ?? []) {
+            prevTargetSet.add(mt);
+          }
+        }
+      }
       const distinctRawBases: string[] = [];
       const distinctRawBaseSet = new Set<string>();
       for (const i of idxs) {
@@ -1048,6 +1264,10 @@ export function remintCoveredLiveIdsWithBindings(
             hasPriorPass || isProvenanceVerified(prevProvenance, rb, tb)
               ? `v:${tb}`
               : `a:${tb}`;
+          const multi = prevMultiBindings?.[rb];
+          if (multi && multi.length >= 2) {
+            nextMultiBindings[rb] = [...multi];
+          }
         }
       } else {
         let alignedTargetByRawBase: Map<string, string> | null = null;
@@ -1102,18 +1322,91 @@ export function remintCoveredLiveIdsWithBindings(
           }
         }
 
-        for (let u = 0; u < instances.length; u++) {
+        // P1-B: when not running head-covered tail alignment, honor the shared
+        // `chainOriginBlocked` and `pinBlocked` guards from
+        // `analyzeBindingMovability`:
+        // - Cloned subsets (`structuredClone([A_1])` under `{ A: A_1, A_1: A_2 }`)
+        //   where upstream `A` is absent stay seated in place (`[A_1]`) and MUST
+        //   NOT drift to `[A_2]` in Pass A or Pass B.
+        // - Mixed `[raw A, pinned A_1]` where `A_1` is WeakMap-pinned keeps
+        //   `raw A` seated (`[A, A_1]`) instead of minting `[A_2, A_1]`.
+        // - Genuinely new unpinned identical arrivals (`[U, A, A_1]` under
+        //   `{ A: A_1 }`, or `[U, A, A_1, A_2]` under `{ A: A_1, A_1: A_2 }`)
+        //   are NOT blocked here: Pass A binds the established keys and Pass B
+        //   mints ONLY the displaced trailing new instance (`A_2` / `A_3`).
+        if (alignedTargetByRawBase === null) {
+          for (const inst of instances) {
+            if (inst.indices.some((idx) => boundIndices.has(idx))) continue;
+            const rb = inst.rawBase;
+            if (prevKeys.has(rb) && passASeatedBlocked.has(rb)) {
+              for (const idx of inst.indices) {
+                boundIndices.add(idx);
+                usedTargets.add(baseIdOf(messages[idx]!.id));
+                usedFullIds.add(messages[idx]!.id);
+              }
+              deferredSeatedKeys.add(rb);
+            }
+          }
+        }
+
+        // Build per-rawBase multi-occurrence target queues when Pass A has
+        // persisted >= 2 targets for `rawBase` (P1-C: zero oscillation on
+        // `[U, A, A#p1, A, A#p1, X]` and `[A, A, A]` across turns & reloads).
+        const multiQueueByRawBase = new Map<string, string[]>();
+        const multiCursorByRawBase = new Map<string, number>();
+        if (alignedTargetByRawBase === null && prevMultiBindings) {
+          for (const [rb] of prevGroupBindings) {
+            const mt = prevMultiBindings[rb];
+            if (mt && mt.length >= 2 && !passASeatedBlocked.has(rb)) {
+              multiQueueByRawBase.set(rb, mt);
+              multiCursorByRawBase.set(rb, 0);
+            }
+          }
+        }
+
+        // Process movable Pass A instances in descending slot order within each
+        // root (matching `computeMovableBindingKeys`, so `A_1 -> A_2` vacates
+        // `A_1` before `A -> A_1` claims it), preserving occurrence order for
+        // instances sharing the same `rawBase`.
+        const passAOrder = instances.map((_, idx) => idx);
+        passAOrder.sort((ia, ib) => {
+          const sa = bindingSlotOrder(instances[ia]!.rawBase, root);
+          const sb = bindingSlotOrder(instances[ib]!.rawBase, root);
+          if (sb !== sa) return sb - sa;
+          return ia - ib;
+        });
+
+        const remainingInstancesByRawBase = new Map<string, number>();
+        for (const inst of instances) {
+          if (inst.indices.some((idx) => boundIndices.has(idx))) continue;
+          remainingInstancesByRawBase.set(
+            inst.rawBase,
+            (remainingInstancesByRawBase.get(inst.rawBase) ?? 0) + 1,
+          );
+        }
+
+        for (const u of passAOrder) {
           const inst = instances[u]!;
           if (inst.indices.some((idx) => boundIndices.has(idx))) continue;
           const rawBase = inst.rawBase;
+          const remInst = remainingInstancesByRawBase.get(rawBase) ?? 0;
+          remainingInstancesByRawBase.set(rawBase, Math.max(0, remInst - 1));
+
+          const multiQueue = multiQueueByRawBase.get(rawBase);
+          const multiCursor = multiCursorByRawBase.get(rawBase) ?? 0;
+          const remainingQueue = multiQueue ? multiQueue.length - multiCursor : 0;
 
           // When the exact same covered rawBase appears as multiple logical
           // instances in one pass (historical prefix echo + trailing live
-          // duplicate), keep earlier echoed/prior-held occurrences bare so the
-          // trailing live instance binds cleanly onto the established target.
+          // duplicate(s)), keep earlier echoed/prior-held occurrences bare so
+          // the trailing live instance(s) bind cleanly onto established targets.
+          const extraPrefixAvailable =
+            multiQueue !== undefined
+              ? remInst > remainingQueue
+              : (instanceCountByRawBase.get(rawBase) ?? 0) > 1 &&
+                lastInstanceIdxByRawBase.get(rawBase) !== u;
           if (
-            (instanceCountByRawBase.get(rawBase) ?? 0) > 1 &&
-            lastInstanceIdxByRawBase.get(rawBase) !== u &&
+            extraPrefixAvailable &&
             coveredBases.has(rawBase) &&
             inst.indices.some(
               (idx) => echoedIndices.has(idx) || prior.has(messages[idx]!.id),
@@ -1122,7 +1415,12 @@ export function remintCoveredLiveIdsWithBindings(
             continue;
           }
 
-          const targetBase = resolvePassATarget(rawBase);
+          let targetBase: string | undefined;
+          if (multiQueue !== undefined && multiCursor < multiQueue.length) {
+            targetBase = multiQueue[multiCursor]!;
+          } else if (multiQueue === undefined) {
+            targetBase = resolvePassATarget(rawBase);
+          }
           if (targetBase === undefined || targetBase === rawBase) {
             continue;
           }
@@ -1143,6 +1441,9 @@ export function remintCoveredLiveIdsWithBindings(
           ) {
             continue;
           }
+          if (multiQueue !== undefined) {
+            multiCursorByRawBase.set(rawBase, multiCursor + 1);
+          }
           usedTargets.add(targetBase);
           for (let p = 0; p < inst.indices.length; p++) {
             const idx = inst.indices[p]!;
@@ -1153,15 +1454,9 @@ export function remintCoveredLiveIdsWithBindings(
             usedFullIds.add(minted);
             touchedIndices.add(idx);
           }
-          nextBindings[rawBase] = targetBase;
-          // Promote to verified-clean ONLY when this pass actually ran with
-          // `hasPriorPass` (or it was already verified-clean); a cold-reload
-          // pass (`!hasPriorPass`) keeps `"a:"` so legacy polluted bindings
-          // remain eligible for self-healing once `lastPassIds` arrives.
-          nextProvenance[rawBase] =
-            hasPriorPass || isProvenanceVerified(prevProvenance, rawBase, targetBase)
-              ? `v:${targetBase}`
-              : `a:${targetBase}`;
+          const verified =
+            hasPriorPass || isProvenanceVerified(prevProvenance, rawBase, targetBase);
+          recordAssignedTarget(rawBase, targetBase, verified);
           changed = true;
         }
       }
@@ -1189,6 +1484,13 @@ export function remintCoveredLiveIdsWithBindings(
         if (c > 0) remainingPrior.set(id, c);
       }
     }
+    const consumePriorBudget = (inst: LogicalInstance): void => {
+      for (const idx of inst.indices) {
+        const id = messages[idx]!.id;
+        const c = remainingPrior.get(id) ?? 0;
+        if (c > 0) remainingPrior.set(id, c - 1);
+      }
+    };
 
     let k = 1;
     for (const inst of instances) {
@@ -1198,8 +1500,14 @@ export function remintCoveredLiveIdsWithBindings(
       const displacedByBinding = usedTargets.has(rawBase);
       if (!displacedByBinding) {
         const anyEchoed = inst.indices.some((idx) => echoedIndices.has(idx));
+        // P1-C: an echoed historical instance STILL consumes its `remainingPrior`
+        // quota so a brand-new duplicate of the same multipart message later in
+        // the SAME turn is NOT swallowed by the echoed copy's unused prior quota!
+        if (anyEchoed) {
+          consumePriorBudget(inst);
+          continue;
+        }
         if (!hasPriorPass) {
-          if (anyEchoed) continue;
           if (
             !coldLedgerAllowsMint ||
             !inst.indices.some((idx) => coldLedgerAllowsMint(idx, rawBase))
@@ -1207,17 +1515,12 @@ export function remintCoveredLiveIdsWithBindings(
             continue;
           }
         }
-        if (anyEchoed) continue;
 
         const heldByPrior = inst.indices.some(
           (idx) => (remainingPrior.get(messages[idx]!.id) ?? 0) > 0,
         );
         if (heldByPrior) {
-          for (const idx of inst.indices) {
-            const id = messages[idx]!.id;
-            const c = remainingPrior.get(id) ?? 0;
-            if (c > 0) remainingPrior.set(id, c - 1);
-          }
+          consumePriorBudget(inst);
           continue;
         }
 
@@ -1257,19 +1560,22 @@ export function remintCoveredLiveIdsWithBindings(
         next[idx] = { ...messages[idx]!, id: minted };
         touchedIndices.add(idx);
       }
-      if (nextBindings[rawBase] === undefined) {
-        nextBindings[rawBase] = mintedBase;
-        nextProvenance[rawBase] = `v:${mintedBase}`;
-      }
+      recordAssignedTarget(rawBase, mintedBase, true);
       k++;
       changed = true;
+    }
+
+    for (const [rb, targets] of assignedTargetsByRawBase) {
+      if (targets.length >= 2) {
+        nextMultiBindings[rb] = targets;
+      }
     }
   }
 
   // P0-A / P2-B: preserve established bindings whose specific `rawBase` slot
   // was absent from a short/partial request (e.g. a 2-message `agent` /
   // `custom_agent` turn interleaved between full history replays, or a partial
-  // chain `[A, X]` under `{ A: A_1, A_1: A_2 }`).
+  // chain `[A, X]` / `[A_1, X]` under `{ A: A_1, A_1: A_2 }`).
   // Require strict liveness OR attested dormant provenance:
   // - Live: `targetBase` currently holds a live ref in `messageRefs.byRaw`.
   // - Dormant: `rawBase -> targetBase` carries attested provenance (`"v:"` or
@@ -1287,7 +1593,7 @@ export function remintCoveredLiveIdsWithBindings(
       }
       if (nextBindings[rawBase] !== undefined) continue;
       if (revokedRawBases.has(rawBase)) continue;
-      if (presentBases.has(rawBase)) continue;
+      if (presentBases.has(rawBase) && !deferredSeatedKeys.has(rawBase)) continue;
       if (usedNextTargets.has(targetBase)) continue;
       if (liveRefBases === null) {
         liveRefBases = new Set<string>();
@@ -1321,23 +1627,32 @@ export function remintCoveredLiveIdsWithBindings(
         )
           ? `v:${targetBase}`
           : `a:${targetBase}`;
+        const prevMulti = prevMultiBindings?.[rawBase];
+        if (prevMulti && prevMulti.length >= 2 && nextMultiBindings[rawBase] === undefined) {
+          nextMultiBindings[rawBase] = [...prevMulti];
+        }
       }
     }
   }
 
   const bindings =
     Object.keys(nextBindings).length > 0 ? nextBindings : undefined;
+  const multiBindings =
+    bindings !== undefined && Object.keys(nextMultiBindings).length > 0
+      ? nextMultiBindings
+      : undefined;
   const provenance =
     bindings !== undefined && Object.keys(nextProvenance).length > 0
       ? nextProvenance
       : undefined;
   const outMessages = changed ? next : messages;
   if (changed && bindings) {
-    markResolvedProjection(outMessages, bindings, touchedIndices);
+    markResolvedProjection(outMessages, bindings, touchedIndices, multiBindings);
   }
   return {
     messages: outMessages,
     bindings,
+    multiBindings,
     provenance,
   };
 }

@@ -1144,6 +1144,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
     const result = runPipeline(nodes, initial, ctx);
     const passIds = result.effects.postRemintIds ?? inboundIds;
     const remintBindings = result.effects.remintBindings;
+    const remintMultiBindings = result.effects.remintMultiBindings;
     const remintProvenance = result.effects.remintProvenance;
     // #2362: lift dead-ref tombstones whose messages came back into the resent
     // view (tombstone-with-clear — types.CompressionState.deadRefs).
@@ -1159,12 +1160,14 @@ export function createCore(ports: Ports = {}): CompressionCore {
     }
     const baseState = { ...result.state };
     delete baseState.remintBindings;
+    delete baseState.remintMultiBindings;
     delete baseState.remintProvenance;
     const state = {
       ...baseState,
       lastPassIds: passIds,
       deadRefs,
       ...(remintBindings !== undefined ? { remintBindings } : {}),
+      ...(remintMultiBindings !== undefined ? { remintMultiBindings } : {}),
       ...(remintProvenance !== undefined ? { remintProvenance } : {}),
     };
     const ccrEffect = result.effects.ccr as CcrEffect | undefined;
@@ -1445,6 +1448,9 @@ const reconcileLiveIdsNode: PipelineNode = {
         reconcileRan: true,
         ...(reminted.bindings !== undefined
           ? { remintBindings: reminted.bindings }
+          : {}),
+        ...(reminted.multiBindings !== undefined
+          ? { remintMultiBindings: reminted.multiBindings }
           : {}),
         ...(reminted.provenance !== undefined
           ? { remintProvenance: reminted.provenance }
@@ -1739,6 +1745,7 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
       ? {
           ...io.state,
           remintBindings: io.effects.remintBindings,
+          remintMultiBindings: io.effects.remintMultiBindings,
           remintProvenance: io.effects.remintProvenance,
         }
       : io.state;
@@ -3118,10 +3125,24 @@ function cloneState(state: CompressionState): CompressionState {
     ...(state.remintBindings !== undefined
         ? { remintBindings: { ...state.remintBindings } }
         : {}),
+    ...(state.remintMultiBindings !== undefined
+        ? { remintMultiBindings: cloneStringArrayMap(state.remintMultiBindings) }
+        : {}),
     ...(state.remintProvenance !== undefined
         ? { remintProvenance: { ...state.remintProvenance } }
         : {}),
   };
+}
+
+function cloneStringArrayMap(
+  map: Record<string, string[]>,
+): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const k of Object.keys(map)) {
+    const arr = map[k];
+    if (arr !== undefined) out[k] = [...arr];
+  }
+  return out;
 }
 
 function scoreRelevance(block: CompressionBlock, terms: string[]): number {

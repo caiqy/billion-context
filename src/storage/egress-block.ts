@@ -85,7 +85,7 @@ export const KSTATE_RESIDUAL_FIELDS = [
     "viewLatches", "emergencyTruncateLatch", "absorbed", "rules", "nudge",
     "stats", "terminalStreak", "nextRuleId", "deadRefs", "sweptOrphanCallIds",
     "renderDeferredRefs", "refLedgerAligned", "timestampsHighWaterRefSeq", "remintBindings",
-    "remintProvenance",
+    "remintMultiBindings", "remintProvenance",
 ] as const;
 
 function isProvenanceAttestedFor(entry: unknown, targetBase: string): entry is string {
@@ -158,6 +158,36 @@ function sanitizeRemintProvenance(
     return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function sanitizeRemintMultiBindings(
+    raw: unknown,
+    keptBindings: Record<string, string> | undefined,
+    liveTargets?: ReadonlySet<string>,
+    keptProvenance?: Record<string, string>,
+    nonRetiredBlockSources?: ReadonlySet<string>,
+): Record<string, string[]> | undefined {
+    if (!keptBindings || !raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    const filterByLive = liveTargets !== undefined && liveTargets.size > 0;
+    const out: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        if (!Array.isArray(v) || v.length < 2) continue;
+        const primary = keptBindings[k];
+        if (primary === undefined) continue;
+        const dormantOk =
+            nonRetiredBlockSources !== undefined &&
+            nonRetiredBlockSources.has(baseIdOf(k)) &&
+            isProvenanceAttestedFor(keptProvenance?.[k], baseIdOf(primary));
+        const keptTargets: string[] = [];
+        for (const item of v) {
+            if (typeof item !== "string" || item.length === 0 || item === k) continue;
+            const tb = baseIdOf(item);
+            if (filterByLive && !liveTargets.has(tb) && !dormantOk) continue;
+            keptTargets.push(item);
+        }
+        if (keptTargets.length >= 2) out[k] = keptTargets;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /** Losslessly prune dead `remintBindings` entries inside the egress kstate
  *  residual (P0-A / P0-B): remove ONLY bindings whose target is demonstrably
  *  dead (neither live in `messageRefs`/`lastPassIds`/blocks NOR dormant-attested
@@ -165,7 +195,11 @@ function sanitizeRemintProvenance(
  *  bindings by an arbitrary count cap. */
 function compactRemintStateForResidual(
     state: CompressionState,
-): { bindings: Record<string, string> | undefined; provenance: Record<string, string> | undefined } {
+): {
+    bindings: Record<string, string> | undefined;
+    multiBindings: Record<string, string[]> | undefined;
+    provenance: Record<string, string> | undefined;
+} {
     const liveTargets = new Set<string>();
     if (state.messageRefs?.byRaw) {
         for (const id of Object.keys(state.messageRefs.byRaw)) {
@@ -196,7 +230,14 @@ function compactRemintStateForResidual(
         bindings,
         liveTargets,
     );
-    return { bindings, provenance };
+    const multiBindings = sanitizeRemintMultiBindings(
+        state.remintMultiBindings,
+        bindings,
+        liveTargets,
+        provenance,
+        nonRetiredBlockSources,
+    );
+    return { bindings, multiBindings, provenance };
 }
 
 export function serializeKstateResidual(state: CompressionState): string {
@@ -205,6 +246,10 @@ export function serializeKstateResidual(state: CompressionState): string {
     for (const field of KSTATE_RESIDUAL_FIELDS) {
         if (field === "remintBindings") {
             if (compact.bindings !== undefined) residual[field] = compact.bindings;
+            continue;
+        }
+        if (field === "remintMultiBindings") {
+            if (compact.multiBindings !== undefined) residual[field] = compact.multiBindings;
             continue;
         }
         if (field === "remintProvenance") {
@@ -224,17 +269,31 @@ function canonicalStringRecord(raw: unknown): Array<[string, string]> {
         .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
 }
 
+function canonicalMultiRecord(raw: unknown): Array<[string, string[]]> {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+    const out: Array<[string, string[]]> = [];
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        if (!Array.isArray(v) || v.length < 2) continue;
+        const arr = v.filter((x): x is string => typeof x === "string" && x.length > 0);
+        if (arr.length >= 2) out.push([k, arr]);
+    }
+    out.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    return out;
+}
+
 function canonicalRemintBindingsKey(kstateJson: string | null): string {
     if (!kstateJson) return "";
     try {
         const parsed = JSON.parse(kstateJson) as {
             remintBindings?: unknown;
+            remintMultiBindings?: unknown;
             remintProvenance?: unknown;
         };
         const bindings = canonicalStringRecord(parsed?.remintBindings);
+        const multi = canonicalMultiRecord(parsed?.remintMultiBindings);
         const provenance = canonicalStringRecord(parsed?.remintProvenance);
-        if (bindings.length === 0 && provenance.length === 0) return "";
-        return JSON.stringify([bindings, provenance]);
+        if (bindings.length === 0 && multi.length === 0 && provenance.length === 0) return "";
+        return JSON.stringify([bindings, multi, provenance]);
     } catch {
         return "";
     }
@@ -312,11 +371,22 @@ export function serializeKstateResidualFromKstateJson(
         cleanedBindings,
         liveTargets,
     );
+    const cleanedMultiBindings = sanitizeRemintMultiBindings(
+        kstate["remintMultiBindings"],
+        cleanedBindings,
+        liveTargets,
+        cleanedProvenance,
+        nonRetiredBlockSources,
+    );
     const residual: Record<string, unknown> = {};
     for (const field of KSTATE_RESIDUAL_FIELDS) {
         if (field === "deadRefs") continue; // not in kstateJson (dedicated table)
         if (field === "remintBindings") {
             if (cleanedBindings !== undefined) residual[field] = cleanedBindings;
+            continue;
+        }
+        if (field === "remintMultiBindings") {
+            if (cleanedMultiBindings !== undefined) residual[field] = cleanedMultiBindings;
             continue;
         }
         if (field === "remintProvenance") {
@@ -557,7 +627,11 @@ export function rebuildEgressKstateOverlay(
             const sidecar = JSON.parse(blockReplay.kstate) as Record<string, unknown>;
             parsedSidecar = sidecar;
             for (const field of KSTATE_RESIDUAL_FIELDS) {
-                if (field === "remintBindings" || field === "remintProvenance") continue; // validated & explicitly cleared below
+                if (
+                    field === "remintBindings" ||
+                    field === "remintMultiBindings" ||
+                    field === "remintProvenance"
+                ) continue; // validated & explicitly cleared below
                 if (sidecar[field] !== undefined) out[field] = sidecar[field];
             }
         } catch {
@@ -747,10 +821,21 @@ export function rebuildEgressKstateOverlay(
                 validated[k] = v;
                 if (attested) validatedProv[k] = provEntry;
             }
-            out["remintBindings"] = Object.keys(validated).length > 0 ? validated : undefined;
-            out["remintProvenance"] = Object.keys(validatedProv).length > 0 ? validatedProv : undefined;
+            const keptBindings = Object.keys(validated).length > 0 ? validated : undefined;
+            const keptProv = Object.keys(validatedProv).length > 0 ? validatedProv : undefined;
+            const keptMulti = sanitizeRemintMultiBindings(
+                parsedSidecar["remintMultiBindings"],
+                keptBindings,
+                validTargets,
+                keptProv,
+                view.length > 0 ? nonRetiredBlockSources : undefined,
+            );
+            out["remintBindings"] = keptBindings;
+            out["remintMultiBindings"] = keptMulti;
+            out["remintProvenance"] = keptProv;
         } else {
             out["remintBindings"] = undefined;
+            out["remintMultiBindings"] = undefined;
             out["remintProvenance"] = undefined;
         }
     }
