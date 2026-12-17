@@ -322,14 +322,13 @@ function collectHistoricalEchoIndices(
     return { echoedIndices: echoed, selfHealIndices: selfHeal };
   }
 
-  // P2-6: cache the shared unknown-prefix array for maxRef===null blocks and
-  // pre-filter every block via the O(|block|) inverted index `incomingByBase`
-  // so long sessions with hundreds of blocks stay near-linear instead of O(B*N).
-  let cachedUnknownPrefixNoMaxRef: Int32Array | null = null;
+  // P2-6 / P2-1: cache unknown-prefix arrays by maxRef so blocks sharing the
+  // same maxRef (especially maxRef===null) never rescan `messages`, and
+  // pre-filter every block via the O(|block|) inverted index `incomingByBase`.
+  const unknownPrefixCache = new Map<number | null, Int32Array>();
   const getUnknownPrefix = (maxRef: number | null): Int32Array => {
-    if (maxRef === null && cachedUnknownPrefixNoMaxRef !== null) {
-      return cachedUnknownPrefixNoMaxRef;
-    }
+    const cached = unknownPrefixCache.get(maxRef);
+    if (cached !== undefined) return cached;
     const prefix = new Int32Array(n + 1);
     for (let i = 0; i < n; i++) {
       const ri = incomingRefSeq[i];
@@ -339,7 +338,7 @@ function collectHistoricalEchoIndices(
         (ri !== null && ri !== undefined && (maxRef === null || ri <= maxRef));
       prefix[i + 1] = prefix[i]! + (knownHistorical ? 0 : 1);
     }
-    if (maxRef === null) cachedUnknownPrefixNoMaxRef = prefix;
+    unknownPrefixCache.set(maxRef, prefix);
     return prefix;
   };
 
@@ -397,23 +396,25 @@ function collectHistoricalEchoIndices(
     let totalIndicesInChain = 0;
     for (const pt of chain) totalIndicesInChain += pt.indices.length;
 
-    let hasLaterRefAnchor = false;
+    let minLaterRefAfterChain: number | null = null;
     if (maxRef !== null) {
       for (let a = refAnchorIndices.length - 1; a >= 0; a--) {
         const j = refAnchorIndices[a]!;
         if (j <= lastIdx) break;
-        if (incomingRefSeq[j]! > maxRef) {
-          hasLaterRefAnchor = true;
-          break;
+        const rj = incomingRefSeq[j]!;
+        if (rj > maxRef) {
+          if (minLaterRefAfterChain === null || rj < minLaterRefAfterChain) {
+            minLaterRefAfterChain = rj;
+          }
         }
       }
     }
+    const hasLaterRefAnchor = minLaterRefAfterChain !== null;
 
-    // P0-A / P1-1: index 0 MUST be a proven historical anchor when
-    // firstIdx === 1. Brand-new unknown trailing messages (`done`, `finally`)
-    // after an unknown opening prompt can NEVER vouch for a prefix echo —
-    // require either a known index 0, a proven later ref anchor, or an already
-    // known (`prior` / covered) message after the chain.
+    // P0-A / P1-1 / P1-2: when firstIdx === 1, index 0 MUST itself be a proven
+    // historical anchor (`prior`, covered block, or ref <= maxRef). Never allow
+    // a single common previously-seen reply (`done`, `ok`) after an unknown
+    // opening prompt to vouch for a historical prefix echo.
     let hasEarlierOrPrefixPosition = false;
     if (firstIdx === 0) {
       hasEarlierOrPrefixPosition = true;
@@ -423,21 +424,7 @@ function collectHistoricalEchoIndices(
         prior.has(messages[0]!.id) ||
         allCandidateCoveredBases.has(incomingBases[0]!) ||
         (r0 !== null && r0 !== undefined && (maxRef === null || r0 <= maxRef));
-      let hasKnownTailAfterChain = false;
-      if (!knownIndex0 && !hasLaterRefAnchor && chain.length >= 3) {
-        for (let j = lastIdx + 1; j < n; j++) {
-          if (
-            prior.has(messages[j]!.id) ||
-            allCandidateCoveredBases.has(incomingBases[j]!)
-          ) {
-            hasKnownTailAfterChain = true;
-            break;
-          }
-        }
-      }
-      hasEarlierOrPrefixPosition =
-        knownIndex0 ||
-        (chain.length >= 3 && (hasLaterRefAnchor || hasKnownTailAfterChain));
+      hasEarlierOrPrefixPosition = knownIndex0;
     } else {
       for (let j = 0; j < firstIdx; j++) {
         const rj = incomingRefSeq[j];
@@ -453,47 +440,53 @@ function collectHistoricalEchoIndices(
       }
     }
 
-    // P0-1: per-point live-ledger protection for established Pass A bindings.
-    // 1. If a bound target (`_1`) already exists as a live ref in
-    //    `messageRefs.byRaw`, NEVER revoke it on a healthy active block whose
-    //    bare members were already pruned from the live view (`maxRef === null`)
-    //    — cold restart round 2+ after appending new Q&A must preserve every
-    //    live `_1` binding regardless of anchor layout. Self-healing a live
-    //    target ref requires positive double-minting proof (`maxRef !== null &&
-    //    hasLaterRefAnchor`) or an inactive polluted block (`isPollutedInactive`).
-    // 2. Even when double-minted or inactive, scan ALL preceding indices
-    //    `j ∈ [1 .. pt.startIdx - 1]` (not just `j < firstIdx`) so a non-block
-    //    live anchor sandwiched inside the chain (e.g. `first answer` +
-    //    `fresh anchor` + `instruction-0..128`) protects every bound point
-    //    strictly after it.
+    // P0-1 / P0-3 / P2-1: per-point live-ledger protection for established Pass A
+    // bindings (linear two-pointer sweep over `refAnchorIndices`).
+    // 1. If a bound target (`_1`) already holds a live ref `br` in
+    //    `messageRefs.byRaw`, self-healing it requires POSITIVE double-minting
+    //    proof that a later anchor existed STRICTLY BETWEEN the block's bare
+    //    refs and the reminted target (`maxRef < minLaterRefAfterChain < br`) —
+    //    holding identically whether the block is active OR was deactivated by
+    //    syncBlocks. Normal subsequent Q&A appends always receive refs strictly
+    //    AFTER `br`, so Turn 2/3/N appends can NEVER retroactively revoke a
+    //    legitimate binding.
+    // 2. Even when double-mint timeline proof holds, any non-block live anchor
+    //    strictly before `pt.startIdx` with `rj < br` (including a truncated
+    //    post-opening anchor `r0 > 1` at index 0) protects `pt`.
     const protectedSelfHealPoints = new Set<number>();
     if (prevBindings) {
-      // Never revoke a bound target that already holds a live ref in
-      // `messageRefs.byRaw` unless we have positive double-minting proof
-      // (`maxRef !== null && hasLaterRefAnchor`) — this holds whether the
-      // block is active OR was deactivated by syncBlocks when its bare prefix
-      // was dropped (P0-1 `freshAtZero` / `directFromDupes`).
-      const allowLiveTargetRevoke = maxRef !== null && hasLaterRefAnchor;
+      let anchorPtr = 0;
+      let minExternalPreRef: number | null = null;
       for (let c = 0; c < chain.length; c++) {
         const pt = chain[c]!;
+        while (
+          anchorPtr < refAnchorIndices.length &&
+          refAnchorIndices[anchorPtr]! < pt.startIdx
+        ) {
+          const j = refAnchorIndices[anchorPtr]!;
+          anchorPtr++;
+          const rj = incomingRefSeq[j]!;
+          if (j === 0 && rj <= 1) continue;
+          if (posByBase.has(incomingBases[j]!)) continue;
+          if (echoed.has(j)) continue;
+          if (minExternalPreRef === null || rj < minExternalPreRef) {
+            minExternalPreRef = rj;
+          }
+        }
         const bound = prevBindings[pt.base];
         if (typeof bound !== "string" || bound === pt.base) continue;
         const br = refSeqByBase.get(bound) ?? null;
         if (br === null) continue;
-        if (!allowLiveTargetRevoke) {
+        const hasDoubleMintTimelineProof =
+          maxRef !== null &&
+          minLaterRefAfterChain !== null &&
+          minLaterRefAfterChain < br;
+        if (!hasDoubleMintTimelineProof) {
           protectedSelfHealPoints.add(c);
           continue;
         }
-        for (let a = 0; a < refAnchorIndices.length; a++) {
-          const j = refAnchorIndices[a]!;
-          if (j >= pt.startIdx) break;
-          if (j === 0) continue;
-          if (posByBase.has(incomingBases[j]!)) continue;
-          if (echoed.has(j)) continue;
-          if (incomingRefSeq[j]! < br) {
-            protectedSelfHealPoints.add(c);
-            break;
-          }
+        if (minExternalPreRef !== null && minExternalPreRef < br) {
+          protectedSelfHealPoints.add(c);
         }
       }
     }
@@ -728,11 +721,13 @@ export function remintCoveredLiveIdsWithBindings(
     coveredBases,
   );
 
-  // P0-3: on cold restart (`lastPassIds === undefined`) when the session was
-  // restored with live `messageRefs.byRaw`, a brand-new duplicate appearing in
-  // the trailing suffix strictly AFTER newer non-block live refs (or strictly
-  // after a non-block ref newer than its covering block's maxRef) MUST be
-  // disambiguated on pass 1 instead of being silently pruned.
+  // P0-3 / P0-2 / P2-1: on cold restart (`lastPassIds === undefined`) when the
+  // session was restored with live `messageRefs.byRaw`, precompute per-block
+  // external live-ref anchor positions in O(N + |blocks|) so per-message
+  // disambiguation runs in O(1) (no O(N^2) block-base copying on large blocks).
+  // Recognizes both j >= 1 non-block anchors AND a truncated post-opening live
+  // anchor moved to index 0 (`ref > maxRef` when maxRef is known, or `ref > 1`
+  // past the opening pin m00001 when maxRef is null).
   let coldLedgerAllowsMint: ((idx: number, rawBase: string) => boolean) | null =
     null;
   if (hasColdLedgerRefs) {
@@ -746,19 +741,48 @@ export function remintCoveredLiveIdsWithBindings(
       const prev = refSeqByBase.get(b);
       if (prev === undefined || seq < prev) refSeqByBase.set(b, seq);
     }
-    const msgRefSeq = new Array<number | null>(messages.length);
+    const liveRefPositions: Array<{ idx: number; base: string; ref: number }> = [];
     let lastLiveRefIdx = -1;
+    let lastLiveRefSeq = -1;
     for (let i = 0; i < messages.length; i++) {
       const id = messages[i]!.id;
       const b = baseIdOf(id);
       const r = refSeqByRaw.get(id) ?? refSeqByBase.get(b) ?? null;
-      msgRefSeq[i] = r;
-      if (r !== null) lastLiveRefIdx = i;
+      if (r !== null) {
+        liveRefPositions.push({ idx: i, base: b, ref: r });
+        lastLiveRefIdx = i;
+        lastLiveRefSeq = r;
+      }
     }
-    const coveringBlocksByBase = new Map<
-      string,
-      Array<{ bases: Set<string>; maxRef: number | null }>
-    >();
+    const hasTrustedTrailingAnchor =
+      lastLiveRefIdx >= 1 || (lastLiveRefIdx === 0 && lastLiveRefSeq > 1);
+
+    interface ColdBlockMeta {
+      id: number;
+      bases: Set<string>;
+      maxRef: number | null;
+      firstExternalAnchorIdx: number;
+    }
+    const computeFirstExternalAnchor = (
+      bases: ReadonlySet<string>,
+      maxRef: number | null,
+    ): number => {
+      for (let p = 0; p < liveRefPositions.length; p++) {
+        const entry = liveRefPositions[p]!;
+        if (bases.has(entry.base)) continue;
+        const validAnchor =
+          entry.idx >= 1
+            ? maxRef === null || entry.ref > maxRef
+            : maxRef !== null
+              ? entry.ref > maxRef
+              : entry.ref > 1;
+        if (validAnchor) return entry.idx;
+      }
+      return -1;
+    };
+
+    const coveringBlocksByBase = new Map<string, ColdBlockMeta[]>();
+    let blockMetaSeq = 0;
     for (const block of state.blocks) {
       if (!block.active || block.expanded === true || block.retired === true) {
         continue;
@@ -771,36 +795,54 @@ export function remintCoveredLiveIdsWithBindings(
         const r = refSeqByRaw.get(id) ?? refSeqByBase.get(b) ?? null;
         if (r !== null && (maxRef === null || r > maxRef)) maxRef = r;
       }
-      const entry = { bases, maxRef };
+      const entry: ColdBlockMeta = {
+        id: blockMetaSeq++,
+        bases,
+        maxRef,
+        firstExternalAnchorIdx: computeFirstExternalAnchor(bases, maxRef),
+      };
       for (const b of bases) {
         const list = coveringBlocksByBase.get(b);
         if (list) list.push(entry);
         else coveringBlocksByBase.set(b, [entry]);
       }
     }
+    const multiBlockCache = new Map<
+      string,
+      { maxRef: number | null; firstExternalAnchorIdx: number }
+    >();
     coldLedgerAllowsMint = (idx: number, rawBase: string): boolean => {
       const blocks = coveringBlocksByBase.get(rawBase);
       if (!blocks || blocks.length === 0) return false;
-      const unionBases = new Set<string>();
-      let coverMaxRef: number | null = null;
-      for (const b of blocks) {
-        for (const base of b.bases) unionBases.add(base);
-        if (b.maxRef !== null && (coverMaxRef === null || b.maxRef > coverMaxRef)) {
-          coverMaxRef = b.maxRef;
+      let coverMaxRef: number | null;
+      let firstExtIdx: number;
+      if (blocks.length === 1) {
+        coverMaxRef = blocks[0]!.maxRef;
+        firstExtIdx = blocks[0]!.firstExternalAnchorIdx;
+      } else {
+        const key = blocks.map((b) => b.id).join(",");
+        let cached = multiBlockCache.get(key);
+        if (cached === undefined) {
+          const unionBases = new Set<string>();
+          let maxRef: number | null = null;
+          for (const b of blocks) {
+            for (const base of b.bases) unionBases.add(base);
+            if (b.maxRef !== null && (maxRef === null || b.maxRef > maxRef)) {
+              maxRef = b.maxRef;
+            }
+          }
+          cached = {
+            maxRef,
+            firstExternalAnchorIdx: computeFirstExternalAnchor(unionBases, maxRef),
+          };
+          multiBlockCache.set(key, cached);
         }
+        coverMaxRef = cached.maxRef;
+        firstExtIdx = cached.firstExternalAnchorIdx;
       }
-      const inTrailingSuffix = lastLiveRefIdx >= 1 && idx > lastLiveRefIdx;
-      for (let j = 1; j < idx; j++) {
-        const rj = msgRefSeq[j];
-        if (rj === null || rj === undefined) continue;
-        if (unionBases.has(baseIdOf(messages[j]!.id))) continue;
-        if (coverMaxRef !== null) {
-          if (rj > coverMaxRef) return true;
-        } else if (inTrailingSuffix) {
-          return true;
-        }
-      }
-      return false;
+      if (firstExtIdx === -1 || idx <= firstExtIdx) return false;
+      if (coverMaxRef !== null) return true;
+      return hasTrustedTrailingAnchor && idx > lastLiveRefIdx;
     };
   }
 
@@ -834,6 +876,7 @@ export function remintCoveredLiveIdsWithBindings(
 
   const next = [...messages];
   const nextBindings: Record<string, string> = {};
+  const revokedRawBases = new Set<string>();
   const touchedIndices = new Set<number>();
   let changed = false;
 
@@ -992,6 +1035,7 @@ export function remintCoveredLiveIdsWithBindings(
           // cold restart where `!hasPriorPass`, never when `targetBase` is
           // covered by an active block).
           if (selfHealIndices.has(i) && !coveredBases.has(targetBase)) {
+            revokedRawBases.add(rawBase);
             continue;
           }
 
@@ -1120,6 +1164,45 @@ export function remintCoveredLiveIdsWithBindings(
       touchedIndices.add(i);
       k++;
       changed = true;
+    }
+  }
+
+  // P0-1: preserve established bindings whose root was temporarily absent from
+  // a short/partial request (e.g. a 2-message `agent` / `custom_agent` turn
+  // interleaved between full history replays). Distinguish "temporarily
+  // unobserved this pass" from "explicitly self-healed/revoked" or "dead":
+  // carry forward absent bindings while their target remains live in
+  // `messageRefs.byRaw` OR their rawBase is still covered by a non-expanded,
+  // non-retired block.
+  if (prevBindings) {
+    let liveRefBases: Set<string> | null = null;
+    let nonRetiredBlockBases: Set<string> | null = null;
+    for (const [rawBase, targetBase] of Object.entries(prevBindings)) {
+      if (typeof targetBase !== "string" || targetBase.length === 0 || targetBase === rawBase) {
+        continue;
+      }
+      if (nextBindings[rawBase] !== undefined) continue;
+      if (revokedRawBases.has(rawBase)) continue;
+      const root = clusterRoot(rawBase);
+      if (root !== null && groups.has(root)) continue;
+      if (liveRefBases === null) {
+        liveRefBases = new Set<string>();
+        for (const id of Object.keys(state.messageRefs.byRaw)) {
+          liveRefBases.add(baseIdOf(id));
+        }
+      }
+      if (nonRetiredBlockBases === null) {
+        nonRetiredBlockBases = new Set<string>();
+        for (const block of state.blocks) {
+          if (block.expanded === true || block.retired === true) continue;
+          for (const id of block.effectiveMessageIds) {
+            nonRetiredBlockBases.add(baseIdOf(id));
+          }
+        }
+      }
+      if (liveRefBases.has(targetBase) || nonRetiredBlockBases.has(rawBase)) {
+        nextBindings[rawBase] = targetBase;
+      }
     }
   }
 

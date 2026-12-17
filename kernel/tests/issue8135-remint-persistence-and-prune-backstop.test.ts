@@ -688,6 +688,8 @@ describe("issue #8135: remint persistence across turns & prune signed-lead backs
     const bigIds = Array.from({ length: 100 }, (_, i) => `h_000000000001${String(i).padStart(4, "0")}`);
     const bigState = createInitialState();
     bigState.blocks.push(activeBlock("b1", bigIds));
+    bigState.messageRefs.byRaw[USER0] = "m00001";
+    bigState.messageRefs.byRef["m00001"] = USER0;
     bigState.lastPassIds = [newU];
     const bigTurn = core.processTurn({
       messages: [
@@ -1584,5 +1586,232 @@ describe("issue #8135: remint persistence across turns & prune signed-lead backs
       [USER0, `${HASH_A}_1`, `${HASH_A}_1#p1`, HASH_B],
     );
     assert.deepEqual(minted.bindings, { [HASH_A]: `${HASH_A}_1` });
+  });
+
+  it("R4 P0-1: short 2-message interleaved request NEVER wipes 3/129/394 established remintBindings on subsequent full replay", () => {
+    const core = createCore();
+    const cfg = defaultConfig(500_000);
+    for (const count of [3, 129, 394]) {
+      const firstAns = "h_00000000000d0000";
+      const dupIds = Array.from(
+        { length: count },
+        (_, i) => `h_00000000000d${String(i + 1).padStart(4, "0")}`,
+      );
+      const fresh1 = "h_00000000000d9901";
+      const fresh2 = "h_00000000000d9902";
+      const latestU = "h_00000000000d9903";
+      const latestM = "h_00000000000d9904";
+
+      const coldState = createInitialState();
+      coldState.blocks.push(activeBlock("b1", [firstAns, ...dupIds]));
+      coldState.remintBindings = Object.fromEntries(dupIds.map((id) => [id, `${id}_1`]));
+      let seq = 1;
+      const addRef = (raw: string) => {
+        const ref = `m${String(seq++).padStart(5, "0")}`;
+        coldState.messageRefs.byRaw[raw] = ref;
+        coldState.messageRefs.byRef[ref] = raw;
+      };
+      addRef(USER0);
+      addRef(fresh1);
+      addRef(fresh2);
+      for (const id of dupIds) addRef(`${id}_1`);
+
+      const fullHistory: CoreMessage[] = [
+        user(USER0, "open"),
+        { id: firstAns, role: "assistant", contentType: "text", text: "first answer" },
+        user(fresh1, "new user"),
+        { id: fresh2, role: "assistant", contentType: "text", text: "fresh anchor" },
+        ...dupIds.map((id, i) =>
+          i % 2 === 0
+            ? user(id, `short-guard-item-${i}`)
+            : { id, role: "assistant", contentType: "text", text: `short-guard-item-${i}` },
+        ),
+        user(latestU, "latest q"),
+        { id: latestM, role: "assistant", contentType: "text", text: "latest a" },
+      ];
+
+      // Turn 1: full history after cold restore.
+      const t1 = core.processTurn({ messages: fullHistory, state: coldState, config: cfg, tokenCount: 5000 });
+      assert.equal(t1.messages.filter((m) => (m.text ?? "").includes("short-guard-item-")).length, count);
+
+      // Turn 2: interleaved 2-message short main-loop request (omits history).
+      const tShort = core.processTurn({
+        messages: [
+          user(fresh1, "new user"),
+          { id: fresh2, role: "assistant", contentType: "text", text: "fresh anchor" },
+        ],
+        state: t1.state,
+        config: cfg,
+        tokenCount: 500,
+      });
+      assert.equal(
+        Object.keys(tShort.state.remintBindings ?? {}).length,
+        count,
+        `short 2-msg request must preserve all ${count} established bindings`,
+      );
+
+      // Turn 3: full replay resumes — all count messages must remain visible.
+      const t3 = core.processTurn({ messages: fullHistory, state: tShort.state, config: cfg, tokenCount: 5000 });
+      assert.equal(
+        t3.messages.filter((m) => (m.text ?? "").includes("short-guard-item-")).length,
+        count,
+        `full replay after short 2-msg turn must keep all ${count} legitimate messages visible`,
+      );
+      assert.equal(Object.keys(t3.state.remintBindings ?? {}).length, count);
+    }
+  });
+
+  it("R4 P0-2: cold restart with sole live anchor truncated to index 0 preserves trailing duplicate user prompt", () => {
+    const core = createCore();
+    const cfg = defaultConfig(200_000);
+    const ack = "h_00000000000e0001";
+    const repeat = "h_00000000000e0002";
+    const ok = "h_00000000000e0003";
+    const go = "h_00000000000e0004";
+    const now = "h_00000000000e0011";
+    const ready = "h_00000000000e0012";
+
+    const coldState = createInitialState();
+    coldState.blocks.push(activeBlock("b1", [ack, repeat, ok, go]));
+    // Cold state restored from live view: `now` has ref m00005 (> 1, post-opening).
+    coldState.messageRefs.byRaw[now] = "m00005";
+    coldState.messageRefs.byRef["m00005"] = now;
+
+    const truncatedIncoming: CoreMessage[] = [
+      { id: now, role: "assistant", contentType: "text", text: "now" },
+      { id: ready, role: "assistant", contentType: "text", text: "ready" },
+      user(go, "go"),
+    ];
+    const pass1 = core.processTurn({ messages: truncatedIncoming, state: coldState, config: cfg, tokenCount: 1000 });
+    assert.ok(pass1.messages.some((m) => (m.text ?? "").includes("go")), "cold pass 1 with index-0 live anchor m00005 must preserve 'go'");
+    assert.equal(pass1.state.remintBindings?.[go], `${go}_1`);
+
+    const pass2 = core.processTurn({ messages: truncatedIncoming, state: pass1.state, config: cfg, tokenCount: 1000 });
+    assert.ok(pass2.messages.some((m) => (m.text ?? "").includes("go")), "cold pass 2 must continue preserving 'go'");
+
+    // Negative check: original opening pin m00001 at index 0 followed directly by a
+    // 1-msg folded block must NOT be falsely minted on cold reload.
+    const pinOnlyState = createInitialState();
+    pinOnlyState.blocks.push(activeBlock("b1", [go]));
+    pinOnlyState.messageRefs.byRaw[USER0] = "m00001";
+    pinOnlyState.messageRefs.byRef["m00001"] = USER0;
+    const pinTurn = core.processTurn({
+      messages: [user(USER0, "open"), user(go, "go")],
+      state: pinOnlyState,
+      config: cfg,
+      tokenCount: 500,
+    });
+    assert.equal(pinTurn.state.remintBindings, undefined, "opening pin m00001 at index 0 must not falsely mint a directly following folded block");
+  });
+
+  it("R4 P0-3: subsequent Q&A appends on Turn 2, Turn 3, and Turn 4 NEVER retroactively self-heal legitimate bindings (requires maxRef < tail < targetRef)", () => {
+    const core = createCore();
+    const cfg = defaultConfig(200_000);
+    const ids = [1, 2, 3, 4].map((n) => `h_00000000000f000${n}`);
+    const state = createInitialState();
+    state.blocks.push(activeBlock("b1", ids));
+    // Old bare refs m00002..m00005 still exist in messageRefs (warm unified DB).
+    state.messageRefs.byRaw[USER0] = "m00001";
+    state.messageRefs.byRef["m00001"] = USER0;
+    ids.forEach((id, i) => {
+      const ref = `m${String(i + 2).padStart(5, "0")}`;
+      state.messageRefs.byRaw[id] = ref;
+      state.messageRefs.byRef[ref] = id;
+    });
+    state.lastPassIds = [USER0];
+    state.remintBindings = Object.fromEntries(ids.map((id) => [id, `${id}_1`]));
+
+    const base: CoreMessage[] = [
+      user(USER0, "original"),
+      { id: ids[0]!, role: "assistant", contentType: "text", text: "ack" },
+      user(ids[1]!, "repeat"),
+      { id: ids[2]!, role: "assistant", contentType: "text", text: "ok" },
+      user(ids[3]!, "go"),
+    ];
+    const t1 = core.processTurn({ messages: base, state, config: cfg, tokenCount: 1000 });
+    assert.equal(Object.keys(t1.state.remintBindings ?? {}).length, 4);
+
+    const req2: CoreMessage[] = [
+      ...base,
+      { id: "h_00000000000f0011", role: "assistant", contentType: "text", text: "new ack" },
+      user("h_00000000000f0012", "new question"),
+    ];
+    const t2 = core.processTurn({ messages: req2, state: t1.state, config: cfg, tokenCount: 1200 });
+    assert.equal(Object.keys(t2.state.remintBindings ?? {}).length, 4);
+
+    const req3: CoreMessage[] = [
+      ...req2,
+      { id: "h_00000000000f0013", role: "assistant", contentType: "text", text: "extra" },
+      user("h_00000000000f0014", "continue"),
+    ];
+    const t3 = core.processTurn({ messages: req3, state: t2.state, config: cfg, tokenCount: 1400 });
+    assert.equal(Object.keys(t3.state.remintBindings ?? {}).length, 4, "Turn 3 append must NEVER revoke legitimate bindings");
+    for (const label of ["ack", "repeat", "ok", "go"]) {
+      assert.ok(t3.messages.some((m) => (m.text ?? "").includes(label)), `Turn 3 must keep '${label}'`);
+    }
+
+    // Positive check: genuine double-minting where a tail ref m00050 sits STRICTLY
+    // BETWEEN bare maxRef (m00005) and polluted targets (m00051..m00054) STILL self-heals!
+    const polluted = createInitialState();
+    polluted.blocks.push(activeBlock("b1", ids));
+    polluted.messageRefs.byRaw[USER0] = "m00001";
+    polluted.messageRefs.byRef["m00001"] = USER0;
+    ids.forEach((id, i) => {
+      const bareRef = `m${String(i + 2).padStart(5, "0")}`;
+      polluted.messageRefs.byRaw[id] = bareRef;
+      polluted.messageRefs.byRef[bareRef] = id;
+    });
+    const tailAnchor = "h_00000000000f0099";
+    polluted.messageRefs.byRaw[tailAnchor] = "m00050";
+    polluted.messageRefs.byRef["m00050"] = tailAnchor;
+    ids.forEach((id, i) => {
+      const pollRef = `m${String(51 + i).padStart(5, "0")}`;
+      polluted.messageRefs.byRaw[`${id}_1`] = pollRef;
+      polluted.messageRefs.byRef[pollRef] = `${id}_1`;
+    });
+    polluted.remintBindings = Object.fromEntries(ids.map((id) => [id, `${id}_1`]));
+    polluted.lastPassIds = [USER0, ...ids.map((id) => `${id}_1`), tailAnchor];
+    const healed = core.processTurn({
+      messages: [...base, user(tailAnchor, "intervening tail")],
+      state: polluted,
+      config: cfg,
+      tokenCount: 1500,
+    });
+    assert.equal(healed.state.remintBindings, undefined, "genuine double-minting (maxRef < tailRef < targetRef) must still self-heal");
+  });
+
+  it("R4 P1-2: unknown opening prompt followed by a common previously-seen reply ('done') NEVER swallows repeated turns", () => {
+    const core = createCore();
+    const cfg = defaultConfig(100_000);
+    const ids = [1, 2, 3, 4].map((n) => `h_000000000010000${n}`);
+    const commonDone = "h_0000000000100091";
+    const state = createInitialState();
+    state.blocks.push(activeBlock("b1", ids));
+    state.messageRefs.byRaw[USER0] = "m00001";
+    state.messageRefs.byRef["m00001"] = USER0;
+    ids.forEach((id, i) => {
+      const ref = `m${String(i + 2).padStart(5, "0")}`;
+      state.messageRefs.byRaw[id] = ref;
+      state.messageRefs.byRef[ref] = id;
+    });
+    // Previously seen common reply `done` carries a live ref strictly after b1!
+    state.messageRefs.byRaw[commonDone] = "m00020";
+    state.messageRefs.byRef["m00020"] = commonDone;
+    state.lastPassIds = [commonDone];
+
+    const incoming: CoreMessage[] = [
+      user("h_0000000000100088", "brand new unknown opening prompt"),
+      { id: ids[0]!, role: "assistant", contentType: "text", text: "ack" },
+      user(ids[1]!, "repeat"),
+      { id: ids[2]!, role: "assistant", contentType: "text", text: "ok" },
+      user(ids[3]!, "go"),
+      { id: commonDone, role: "assistant", contentType: "text", text: "done" },
+      user("h_0000000000100092", "finally"),
+    ];
+    const turn = core.processTurn({ messages: incoming, state, config: cfg, tokenCount: 800 });
+    const texts = turn.messages.map((m) => m.text ?? "");
+    for (const label of ["ack", "repeat", "ok", "go", "done", "finally"]) {
+      assert.ok(texts.some((t) => t.includes(label)), `expected '${label}' to survive despite old ref on 'done'`);
+    }
   });
 });
