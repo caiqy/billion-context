@@ -1884,3 +1884,55 @@ test("P0-2: reconcileFoldCoverage repair/warn/off differential — repair must N
     assert.equal(offRes.visibleNewCount, 6);
     assert.equal(repairRes.b1HasRemintedId, false, "repair mode must NEVER rewrite old b1 coverage onto reminted _1 ids");
 });
+
+test("R4 P1-5: claims blocked by protectedRemintTargets report unmatched/0 claims and NEVER mutate lastPassIds from undefined to []", () => {
+    const msgs: CoreMessage[] = Array.from({ length: 12 }, (_, i) => ({
+        id: `h_00000000000001${String(i).padStart(2, "0")}`,
+        role: i % 2 === 0 ? "user" : "assistant",
+        contentType: "text",
+        text: i === 2
+            ? "folded covered payload unique phrase beta sigma theta"
+            : `anchor slot ${i} unique phrase token_${i}_alpha`,
+    }));
+    const m2 = msgs[2]!;
+    const makeSeeded = (tag: string) => {
+        const s = getSession(`p15-${tag}-${Date.now()}`);
+        s.state.blocks.push({
+            blockId: "b1",
+            runId: "r1",
+            tier: 1,
+            directMessageIds: [m2.id],
+            effectiveMessageIds: [m2.id],
+            summary: "summary b1",
+            originalTokens: 100,
+            compressedTokens: 20,
+            createdAt: 1,
+            survivedCount: 0,
+            generation: "young",
+            active: true,
+        });
+        reconcileFoldCoverage(s, msgs, { mode: "repair" });
+        s.state.lastPassIds = undefined;
+        return s;
+    };
+    const remintedWire: CoreMessage[] = [
+        ...msgs.slice(0, 2),
+        { ...m2, id: `${m2.id}_1` },
+        ...msgs.slice(3),
+    ];
+
+    // Control: without remintBindings, positional/norm reconciliation claims m2 -> m2_1.
+    const control = makeSeeded("ctrl");
+    const ctrlRes = reconcileFoldCoverage(control, remintedWire, { mode: "repair" });
+    assert.equal(ctrlRes.kind, "reanchored");
+    assert.equal(ctrlRes.claims, 1);
+
+    // Guarded: with remintBindings protecting m2_1, the claim is stripped BEFORE accounting.
+    const guarded = makeSeeded("guarded");
+    guarded.state.remintBindings = { [m2.id]: `${m2.id}_1` };
+    const res = reconcileFoldCoverage(guarded, remintedWire, { mode: "repair" });
+    assert.equal(res.claims, 0, "all claims targeting protectedRemintTargets must be filtered BEFORE accounting");
+    assert.equal(res.kind, "unmatched", "blocked claims must NOT misreport kind='reanchored'");
+    assert.equal(guarded.state.lastPassIds, undefined, "blocked claims must NEVER mutate lastPassIds from undefined to []");
+    assert.deepEqual(guarded.state.blocks[0]!.effectiveMessageIds, [m2.id], "b1 coverage must stay untouched");
+});

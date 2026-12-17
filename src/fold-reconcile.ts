@@ -2040,6 +2040,34 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     }
 
     const plan = planReconciliation(oldOrder, anchors, msgs, covered, positions, new Set(Object.keys(expected)));
+    // P0-2 / P1-5: reject any drift claim targeting an established remint target
+    // (`h_..._1`) BEFORE coverage accounting, anchor refresh, return verdict
+    // (`reanchored`), and `lastPassIds` mutation — so blocked claims never report
+    // false `reanchored` or mutate `lastPassIds: undefined -> []`.
+    const staleBindings = (session.state as { remintBindings?: Record<string, string> })?.remintBindings;
+    if (staleBindings && plan.claims.size > 0) {
+        const protectedRemintTargets = new Set<string>();
+        for (const target of Object.values(staleBindings)) {
+            if (typeof target === "string" && target.length > 0) {
+                protectedRemintTargets.add(baseIdOf(target));
+            }
+        }
+        if (protectedRemintTargets.size > 0) {
+            const unmatchedSet = new Set(plan.unmatched);
+            for (const [oldId, targets] of [...plan.claims.entries()]) {
+                const kept = targets.filter((newId) => !protectedRemintTargets.has(baseIdOf(newId)));
+                if (kept.length === 0) {
+                    plan.claims.delete(oldId);
+                    if (!unmatchedSet.has(oldId)) {
+                        plan.unmatched.push(oldId);
+                        unmatchedSet.add(oldId);
+                    }
+                } else if (kept.length !== targets.length) {
+                    plan.claims.set(oldId, kept);
+                }
+            }
+        }
+    }
     if (plan.pass0Desync) {
         loggerLog("warn", `[fold-reconcile] Pass 0 disabled: stored positional copy desynced from order backbone (session=${session.id}, copyIds=${positions?.ids.length ?? -1}, backbone=${oldOrder.length})`);
     }
@@ -2623,28 +2651,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     }
 
     if (plan.claims.size > 0 && mode === "repair") {
-        // P0-2 belt-and-suspenders guard: never let a drift claim hijack an
-        // established remint target (e.g. `h_..._1`) that represents a distinct
-        // live duplicate instance rather than a re-serialized covered message.
-        const staleBindings = (session.state as { remintBindings?: Record<string, string> })?.remintBindings;
-        const protectedRemintTargets = new Set<string>();
-        if (staleBindings) {
-            for (const target of Object.values(staleBindings)) {
-                if (typeof target === "string" && target.length > 0) {
-                    protectedRemintTargets.add(baseIdOf(target));
-                }
-            }
-        }
-        const safeClaims = new Map<string, string[]>();
-        for (const [oldId, targets] of plan.claims) {
-            const kept = protectedRemintTargets.size > 0
-                ? targets.filter((newId) => !protectedRemintTargets.has(baseIdOf(newId)))
-                : targets;
-            if (kept.length > 0) safeClaims.set(oldId, kept);
-        }
-        if (safeClaims.size > 0) {
-            rewriteBlocks(blocks, safeClaims);
-        }
+        rewriteBlocks(blocks, plan.claims);
         // The kernel pipeline runs reconcileLiveIdsNode (remintCoveredLiveIds)
         // BEFORE syncBlocks/prune: a live message whose id exactly matches a
         // covered id but was absent from the previous pass gets its id
@@ -2655,7 +2662,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         const prior = new Set(session.state?.lastPassIds ?? []);
         let bindingsChanged = false;
         const nextBindings = staleBindings ? { ...staleBindings } : undefined;
-        for (const targets of safeClaims.values()) {
+        for (const targets of plan.claims.values()) {
             for (const newId of targets) {
                 prior.add(newId);
                 if (nextBindings) {

@@ -107,6 +107,27 @@ function computeMovableBindingKeys(
   }
   const movable = new Set<string>();
   for (const [root, list] of byRoot) {
+    // P1-3: if a binding key `rawBase` is ALSO the target of an earlier link in
+    // the same root chain (`prev -> rawBase -> targetBase`), it may only shift
+    // when its entire upstream chain origin is present and unpinned in this
+    // array. That prevents already-projected cloned subsets like
+    // `structuredClone([A_1])` under `{ A: A_1, A_1: A_2 }` from drifting to
+    // `A_2` when `A` is absent.
+    const sourceOfTarget = new Map<string, string>();
+    for (const [rawBase, targetBase] of list) {
+      sourceOfTarget.set(targetBase, rawBase);
+    }
+    const chainOriginPresent = (rawBase: string): boolean => {
+      let cur = rawBase;
+      const visited = new Set<string>();
+      while (sourceOfTarget.has(cur) && !visited.has(cur)) {
+        visited.add(cur);
+        const prev = sourceOfTarget.get(cur)!;
+        if (!presentBases.has(prev) || pinnedBases.has(prev)) return false;
+        cur = prev;
+      }
+      return true;
+    };
     list.sort(
       (a, b) => bindingSlotOrder(b[0], root) - bindingSlotOrder(a[0], root),
     );
@@ -114,6 +135,7 @@ function computeMovableBindingKeys(
       if (!presentBases.has(rawBase)) continue;
       if (pinnedBases.has(rawBase)) continue;
       if (pinnedBases.has(targetBase)) continue;
+      if (!chainOriginPresent(rawBase)) continue;
       if (!presentBases.has(targetBase) || movable.has(targetBase)) {
         movable.add(rawBase);
       }
@@ -628,16 +650,14 @@ export function applyRemintBindings(
   const movable = computeMovableBindingKeys(bindings, presentBases, pinnedBases);
 
   // Track occupied full ids among non-moving messages to guarantee zero
-  // duplicate full ids introduced by projection (P1-A invariant).
+  // duplicate full ids introduced by projection (P1-A / P1-3 invariant).
   const finalOccupiedFullIds = new Set<string>();
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i]!;
     const rawBase = baseIdOf(m.id);
     const isPinned = RESOLVED_MESSAGE_SIG.get(m) === sig;
     const isPrefixDuplicate =
-      (exactIdCounts.get(m.id) ?? 0) > 1 &&
-      exactIdLastIndex.get(m.id) !== i &&
-      coveredBases.has(rawBase);
+      (exactIdCounts.get(m.id) ?? 0) > 1 && exactIdLastIndex.get(m.id) !== i;
     if (isPinned || isPrefixDuplicate || !movable.has(rawBase)) {
       finalOccupiedFullIds.add(m.id);
     }
@@ -651,13 +671,12 @@ export function applyRemintBindings(
     if (!movable.has(rawBase)) return m;
     const targetBase = bindings[rawBase];
     if (!targetBase || targetBase === rawBase) return m;
-    // P1-A: when the exact same covered raw id appears both as a historical
-    // prefix echo and as a trailing duplicate, keep the prefix echo bare and
-    // project only the trailing duplicate.
+    // P1-A / P1-3: when the exact same raw id appears multiple times (e.g.
+    // historical prefix echo(es) + trailing live duplicate `[A, A, A]`), keep
+    // earlier occurrences bare and project only the trailing occurrence.
     if (
       (exactIdCounts.get(m.id) ?? 0) > 1 &&
-      exactIdLastIndex.get(m.id) !== idx &&
-      coveredBases.has(rawBase)
+      exactIdLastIndex.get(m.id) !== idx
     ) {
       return m;
     }
@@ -712,6 +731,10 @@ export function remintCoveredLiveIdsWithBindings(
     return { messages, bindings: undefined };
   }
   const prior = new Set(state.lastPassIds ?? []);
+  const priorCounts = new Map<string, number>();
+  for (const id of state.lastPassIds ?? []) {
+    priorCounts.set(id, (priorCounts.get(id) ?? 0) + 1);
+  }
   const priorBases = new Set((state.lastPassIds ?? []).map(baseIdOf));
   const { echoedIndices, selfHealIndices } = collectHistoricalEchoIndices(
     messages,
@@ -892,10 +915,60 @@ export function remintCoveredLiveIdsWithBindings(
     const boundIndices = new Set<number>();
     const usedTargets = new Set<string>();
     const usedFullIds = new Set<string>();
-    const boundTargetByRawBase = new Map<string, string>();
+
+    // P1-3 / P1-4: partition this root cluster into ordered per-occurrence
+    // logical instances. Parts of the same multi-part message (both `A#0`/`A#1`
+    // and real host un-suffixed head `A` + `A#p1`) belong to ONE LogicalInstance,
+    // while a repeated occurrence of the same `rawBase` (seen tail repeated or
+    // new bare head after a gap) starts a fresh LogicalInstance so `[U, A, A#p1,
+    // A, A#p1, X]` and `[A, A, A]` assign atomic per-occurrence ids without
+    // cross-occurrence leakage or `A_2` / `A_3#p1` splits.
+    interface LogicalInstance {
+      rawBase: string;
+      indices: number[];
+      tails: string[];
+      seenTails: Set<string>;
+      lastIdx: number;
+    }
+    const instances: LogicalInstance[] = [];
+    const openByRawBase = new Map<string, LogicalInstance>();
+    for (const i of idxs) {
+      const id = messages[i]!.id;
+      const rawBase = baseIdOf(id);
+      const hash = id.indexOf("#");
+      const tail = hash > 0 ? id.slice(hash) : "";
+      const existing = openByRawBase.get(rawBase);
+      const startsNewInstance =
+        existing === undefined ||
+        existing.seenTails.has(tail) ||
+        (tail === "" && existing.lastIdx !== i - 1);
+      if (startsNewInstance) {
+        const inst: LogicalInstance = {
+          rawBase,
+          indices: [i],
+          tails: [tail],
+          seenTails: new Set([tail]),
+          lastIdx: i,
+        };
+        instances.push(inst);
+        openByRawBase.set(rawBase, inst);
+      } else {
+        existing.indices.push(i);
+        existing.tails.push(tail);
+        existing.seenTails.add(tail);
+        existing.lastIdx = i;
+      }
+    }
+    const instanceCountByRawBase = new Map<string, number>();
+    const lastInstanceIdxByRawBase = new Map<string, number>();
+    for (let u = 0; u < instances.length; u++) {
+      const rb = instances[u]!.rawBase;
+      instanceCountByRawBase.set(rb, (instanceCountByRawBase.get(rb) ?? 0) + 1);
+      lastInstanceIdxByRawBase.set(rb, u);
+    }
 
     // Pass A (#8135 / P0-A / P1-A / P1-B / P1-C): deterministically replay
-    // established remint bindings.
+    // established remint bindings per logical occurrence instance.
     if (prevGroupBindings && prevGroupBindings.length > 0) {
       const prevKeys = new Set<string>(prevGroupBindings.map((entry) => entry[0]));
       const prevTargets = prevGroupBindings.map((entry) => entry[1]);
@@ -952,20 +1025,6 @@ export function remintCoveredLiveIdsWithBindings(
           }
         }
 
-        // P1-2: pre-pin already-resolved WeakMap instances in this cluster
-        // BEFORE Pass A assigns any binding, so mixed `[raw A, pinned A_1]`
-        // NEVER moves `raw A` onto `A_1` and produces duplicate `[A_1, A_1]`.
-        // (Un-pinned `[raw A, A_1]` — such as a genuine second identical
-        // message derived in-pass — still lets `raw A -> A_1` displace `A_1`
-        // to `A_2` in Pass B, also keeping every id strictly unique.)
-        const exactCountsInGroup = new Map<string, number>();
-        const exactLastIdxInGroup = new Map<string, number>();
-        for (const i of idxs) {
-          const id = messages[i]!.id;
-          exactCountsInGroup.set(id, (exactCountsInGroup.get(id) ?? 0) + 1);
-          exactLastIdxInGroup.set(id, i);
-        }
-
         const resolvePassATarget = (rawBase: string): string | undefined => {
           if (alignedTargetByRawBase !== null) {
             return alignedTargetByRawBase.get(rawBase);
@@ -979,50 +1038,43 @@ export function remintCoveredLiveIdsWithBindings(
           return undefined;
         };
 
+        // P1-2: pre-pin already-resolved WeakMap instances in this cluster
+        // BEFORE Pass A assigns any binding, so mixed `[raw A, pinned A_1]`
+        // NEVER moves `raw A` onto `A_1` and produces duplicate `[A_1, A_1]`.
         if (hasAnyPrevBinding) {
-          for (const i of idxs) {
-            const m = messages[i]!;
-            if (RESOLVED_MESSAGE_SIG.get(m) === prevSig) {
-              boundIndices.add(i);
-              const curBase = baseIdOf(m.id);
-              usedTargets.add(curBase);
-              usedFullIds.add(m.id);
+          for (const inst of instances) {
+            if (
+              inst.indices.some(
+                (idx) => RESOLVED_MESSAGE_SIG.get(messages[idx]!) === prevSig,
+              )
+            ) {
+              for (const idx of inst.indices) {
+                boundIndices.add(idx);
+                usedTargets.add(baseIdOf(messages[idx]!.id));
+                usedFullIds.add(messages[idx]!.id);
+              }
             }
           }
         }
 
-        for (const i of idxs) {
-          if (boundIndices.has(i)) continue;
-          const m = messages[i]!;
-          const id = m.id;
-          const rawBase = baseIdOf(id);
-          const hash = id.indexOf("#");
-          const tail = hash > 0 ? id.slice(hash) : "";
+        for (let u = 0; u < instances.length; u++) {
+          const inst = instances[u]!;
+          if (inst.indices.some((idx) => boundIndices.has(idx))) continue;
+          const rawBase = inst.rawBase;
 
-          // When the exact same covered raw id appears multiple times in one
-          // pass (e.g. historical prefix echo + trailing live duplicate), keep
-          // earlier echoed/prior-held occurrences bare so the trailing live
-          // duplicate binds cleanly onto the established target.
+          // When the exact same covered rawBase appears as multiple logical
+          // instances in one pass (historical prefix echo + trailing live
+          // duplicate), keep earlier echoed/prior-held occurrences bare so the
+          // trailing live instance binds cleanly onto the established target.
           if (
-            (exactCountsInGroup.get(id) ?? 0) > 1 &&
-            exactLastIdxInGroup.get(id) !== i &&
+            (instanceCountByRawBase.get(rawBase) ?? 0) > 1 &&
+            lastInstanceIdxByRawBase.get(rawBase) !== u &&
             coveredBases.has(rawBase) &&
-            (echoedIndices.has(i) || prior.has(id))
+            inst.indices.some(
+              (idx) => echoedIndices.has(idx) || prior.has(messages[idx]!.id),
+            )
           ) {
             continue;
-          }
-
-          const siblingTarget = boundTargetByRawBase.get(rawBase);
-          if (siblingTarget !== undefined) {
-            const minted = `${siblingTarget}${tail}`;
-            if (!usedFullIds.has(minted)) {
-              next[i] = { ...m, id: minted };
-              boundIndices.add(i);
-              usedFullIds.add(minted);
-              touchedIndices.add(i);
-              changed = true;
-              continue;
-            }
           }
 
           const targetBase = resolvePassATarget(rawBase);
@@ -1031,25 +1083,32 @@ export function remintCoveredLiveIdsWithBindings(
           }
 
           // P0-A / P1-C self-healing: ONLY revoke a stale binding when
-          // `selfHealIndices` has strong non-tail historical proof (never on
-          // cold restart where `!hasPriorPass`, never when `targetBase` is
-          // covered by an active block).
-          if (selfHealIndices.has(i) && !coveredBases.has(targetBase)) {
+          // `selfHealIndices` has strong non-tail historical proof.
+          if (
+            inst.indices.some((idx) => selfHealIndices.has(idx)) &&
+            !coveredBases.has(targetBase)
+          ) {
             revokedRawBases.add(rawBase);
             continue;
           }
 
-          const minted = `${targetBase}${tail}`;
-          if (usedTargets.has(targetBase) || usedFullIds.has(minted)) {
+          if (
+            usedTargets.has(targetBase) ||
+            inst.tails.some((tail) => usedFullIds.has(`${targetBase}${tail}`))
+          ) {
             continue;
           }
-          next[i] = { ...m, id: minted };
-          boundIndices.add(i);
           usedTargets.add(targetBase);
-          usedFullIds.add(minted);
-          boundTargetByRawBase.set(rawBase, targetBase);
+          for (let p = 0; p < inst.indices.length; p++) {
+            const idx = inst.indices[p]!;
+            const tail = inst.tails[p]!;
+            const minted = `${targetBase}${tail}`;
+            next[idx] = { ...messages[idx]!, id: minted };
+            boundIndices.add(idx);
+            usedFullIds.add(minted);
+            touchedIndices.add(idx);
+          }
           nextBindings[rawBase] = targetBase;
-          touchedIndices.add(i);
           changed = true;
         }
       }
@@ -1065,75 +1124,59 @@ export function remintCoveredLiveIdsWithBindings(
       liveIds.add(baseIdOf(next[i]!.id));
     }
 
-    // P1-B / P1-3: group remaining unbound indices by logical instance
-    // (`rawBase` that has at least one `#tail` sibling, covering BOTH
-    // `A#0`/`A#1` AND real host encoding un-suffixed head `A` + `A#p1`) so
-    // all sibling parts make ONE unified keep-vs-mint decision instead of
-    // splitting `A` / `A_1#p1` or `A#0` / `A_1#1`.
-    const rawBasesWithPartSiblings = new Set<string>();
+    // Per-id prior occurrence budget: if `lastPassIds` held 1 occurrence of
+    // `A` and the incoming pass contains `[A, A#p1, A, A#p1]`, instance #0
+    // consumes the 1 prior budget (keeping `[A, A#p1]` unified) while
+    // instance #1 cleanly mints `[A_1, A_1#p1]`.
+    const remainingPrior = new Map<string, number>();
     for (const i of idxs) {
-      if (boundIndices.has(i)) continue;
       const id = messages[i]!.id;
-      if (id.includes("#")) rawBasesWithPartSiblings.add(baseIdOf(id));
-    }
-    const priorHeldRawBases = new Set<string>();
-    const echoedRawBases = new Set<string>();
-    for (const i of idxs) {
-      if (boundIndices.has(i)) continue;
-      const id = messages[i]!.id;
-      const rb = baseIdOf(id);
-      if (!rawBasesWithPartSiblings.has(rb)) continue;
-      if (prior.has(id)) priorHeldRawBases.add(rb);
-      if (echoedIndices.has(i)) echoedRawBases.add(rb);
-    }
-
-    const mintedTargetByRawBase = new Map<string, string>();
-    let k = 1;
-    for (const i of idxs) {
-      if (boundIndices.has(i)) continue;
-      const m = messages[i]!;
-      const id = m.id;
-      const rawBase = baseIdOf(id);
-      const hash = id.indexOf("#");
-      const tail = hash > 0 ? id.slice(hash) : "";
-
-      const existingMintedBase = mintedTargetByRawBase.get(rawBase);
-      if (existingMintedBase !== undefined) {
-        const siblingMinted = `${existingMintedBase}${tail}`;
-        if (!usedFullIds.has(siblingMinted)) {
-          usedFullIds.add(siblingMinted);
-          next[i] = { ...m, id: siblingMinted };
-          touchedIndices.add(i);
-          changed = true;
-          continue;
-        }
+      if (!remainingPrior.has(id)) {
+        const c = priorCounts.get(id) ?? 0;
+        if (c > 0) remainingPrior.set(id, c);
       }
+    }
+
+    let k = 1;
+    for (const inst of instances) {
+      if (inst.indices.some((idx) => boundIndices.has(idx))) continue;
+      const rawBase = inst.rawBase;
 
       const displacedByBinding = usedTargets.has(rawBase);
       if (!displacedByBinding) {
+        const anyEchoed = inst.indices.some((idx) => echoedIndices.has(idx));
         if (!hasPriorPass) {
-          if (echoedIndices.has(i)) continue;
-          if (!coldLedgerAllowsMint || !coldLedgerAllowsMint(i, rawBase)) {
+          if (anyEchoed) continue;
+          if (
+            !coldLedgerAllowsMint ||
+            !inst.indices.some((idx) => coldLedgerAllowsMint(idx, rawBase))
+          ) {
             continue;
           }
         }
-        if (echoedIndices.has(i)) continue;
-        if (
-          rawBasesWithPartSiblings.has(rawBase) &&
-          (priorHeldRawBases.has(rawBase) || echoedRawBases.has(rawBase))
-        ) {
-          // P1-B / P1-3: all sibling parts of a multi-part logical instance
-          // (both `A#0`/`A#1` and un-suffixed head `A` + `A#p1`) stay unified
-          // with any prior-held or echoed sibling instead of splitting.
+        if (anyEchoed) continue;
+
+        const heldByPrior = inst.indices.some(
+          (idx) => (remainingPrior.get(messages[idx]!.id) ?? 0) > 0,
+        );
+        if (heldByPrior) {
+          for (const idx of inst.indices) {
+            const id = messages[idx]!.id;
+            const c = remainingPrior.get(id) ?? 0;
+            if (c > 0) remainingPrior.set(id, c - 1);
+          }
           continue;
         }
+
         const exactCovered = coveredBases.has(rawBase);
         const exactCoveredInactive = inactiveBases.has(rawBase);
-        if (prior.has(id)) continue;
         if (!exactCovered && !(exactCoveredInactive && rootContinues)) continue;
         if (
-          m.contentType === "reasoning" &&
-          reasoningCompanionWillBePruned(messages, i, coveredBases, prior)
+          inst.indices.every(
+            (idx) =>
+              messages[idx]!.contentType === "reasoning" &&
+              reasoningCompanionWillBePruned(messages, idx, coveredBases, prior),
+          )
         ) {
           continue;
         }
@@ -1145,23 +1188,25 @@ export function remintCoveredLiveIdsWithBindings(
         liveIds.has(`${root}_${k}`) ||
         usedTargets.has(`${root}_${k}`) ||
         priorBases.has(`${root}_${k}`) ||
-        prior.has(`${root}_${k}`)
+        prior.has(`${root}_${k}`) ||
+        inst.tails.some((tail) => usedFullIds.has(`${root}_${k}${tail}`))
       ) {
         k++;
       }
       const mintedBase = `${root}_${k}`;
-      const minted = `${mintedBase}${tail}`;
       liveIds.add(mintedBase);
       usedTargets.add(mintedBase);
-      usedFullIds.add(minted);
-      if (!mintedTargetByRawBase.has(rawBase)) {
-        mintedTargetByRawBase.set(rawBase, mintedBase);
+      for (let p = 0; p < inst.indices.length; p++) {
+        const idx = inst.indices[p]!;
+        const tail = inst.tails[p]!;
+        const minted = `${mintedBase}${tail}`;
+        usedFullIds.add(minted);
+        next[idx] = { ...messages[idx]!, id: minted };
+        touchedIndices.add(idx);
       }
       if (nextBindings[rawBase] === undefined) {
         nextBindings[rawBase] = mintedBase;
       }
-      next[i] = { ...m, id: minted };
-      touchedIndices.add(i);
       k++;
       changed = true;
     }

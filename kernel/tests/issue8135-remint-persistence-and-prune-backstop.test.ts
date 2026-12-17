@@ -1814,4 +1814,80 @@ describe("issue #8135: remint persistence across turns & prune signed-lead backs
       assert.ok(texts.some((t) => t.includes(label)), `expected '${label}' to survive despite old ref on 'done'`);
     }
   });
+
+  it("R4 P1-3 & P1-4: cloned subset projection never drifts, [A,A,A] stays distinct, and repeated [U, A, A#p1, A, A#p1, X] never splits across k values", () => {
+    // 1. P1-3: structuredClone([A_1]) under { A: A_1, A_1: A_2 } must NOT drift to A_2.
+    const chainState = createInitialState();
+    chainState.blocks.push(activeBlock("b1", [HASH_A]));
+    chainState.remintBindings = { [HASH_A]: `${HASH_A}_1`, [`${HASH_A}_1`]: `${HASH_A}_2` };
+    const clonedSingle = structuredClone([user(`${HASH_A}_1`, "already projected")]) as CoreMessage[];
+    assert.deepEqual(
+      applyRemintBindings(clonedSingle, chainState).map((m) => m.id),
+      [`${HASH_A}_1`],
+      "structuredClone([A_1]) must stay A_1 instead of drifting to A_2",
+    );
+    // Full raw pair [A, A_1] still projects cleanly to [A_1, A_2], and cloned [A_1, A_2] is idempotent.
+    const rawPair = [user(HASH_A, "first"), user(`${HASH_A}_1`, "second")];
+    const projPair = applyRemintBindings(rawPair, chainState);
+    assert.deepEqual(projPair.map((m) => m.id), [`${HASH_A}_1`, `${HASH_A}_2`]);
+    assert.deepEqual(
+      applyRemintBindings(structuredClone(projPair) as CoreMessage[], chainState).map((m) => m.id),
+      [`${HASH_A}_1`, `${HASH_A}_2`],
+    );
+
+    // 2. P1-3: [A, A, A] in applyRemintBindings projects trailing copy, never index 0.
+    const tripleState = createInitialState();
+    tripleState.remintBindings = { [HASH_A]: `${HASH_A}_1` };
+    assert.deepEqual(
+      applyRemintBindings(
+        [user(HASH_A, "c0"), user(HASH_A, "c1"), user(HASH_A, "c2")],
+        tripleState,
+      ).map((m) => m.id),
+      [HASH_A, HASH_A, `${HASH_A}_1`],
+    );
+
+    // 3. P1-4: repeated multi-part pairs [U, A, A#p1, A, A#p1, X] with neither in prior
+    // must yield [U, A_1, A_1#p1, A_2, A_2#p1, X] (never A_2 / A_3#p1 split!).
+    const dupPairState = createInitialState();
+    dupPairState.blocks.push(activeBlock("b1", [HASH_A, `${HASH_A}#p1`]));
+    dupPairState.lastPassIds = [USER0, HASH_B];
+    const dupPairs = remintCoveredLiveIdsWithBindings(
+      [
+        user(USER0, "u"),
+        { id: HASH_A, role: "assistant", contentType: "text", text: "pair-1-head" },
+        { id: `${HASH_A}#p1`, role: "assistant", contentType: "tool_call", text: "pair-1-tail" },
+        { id: HASH_A, role: "assistant", contentType: "text", text: "pair-2-head" },
+        { id: `${HASH_A}#p1`, role: "assistant", contentType: "tool_call", text: "pair-2-tail" },
+        user(HASH_B, "x"),
+      ],
+      dupPairState,
+    );
+    assert.deepEqual(
+      dupPairs.messages.map((m) => m.id),
+      [USER0, `${HASH_A}_1`, `${HASH_A}_1#p1`, `${HASH_A}_2`, `${HASH_A}_2#p1`, HASH_B],
+      "repeated multi-part occurrences must stay paired per occurrence (A_1/A_1#p1 and A_2/A_2#p1)",
+    );
+
+    // 4. P1-4: first pair held in prior (`lastPassIds = [U, A]`), second pair new ->
+    // first pair stays unified bare `[A, A#p1]`, second pair mints `[A_1, A_1#p1]`!
+    const onePriorState = createInitialState();
+    onePriorState.blocks.push(activeBlock("b1", [HASH_A, `${HASH_A}#p1`]));
+    onePriorState.lastPassIds = [USER0, HASH_A];
+    const onePrior = remintCoveredLiveIdsWithBindings(
+      [
+        user(USER0, "u"),
+        { id: HASH_A, role: "assistant", contentType: "text", text: "pair-1-head" },
+        { id: `${HASH_A}#p1`, role: "assistant", contentType: "tool_call", text: "pair-1-tail" },
+        { id: HASH_A, role: "assistant", contentType: "text", text: "pair-2-head" },
+        { id: `${HASH_A}#p1`, role: "assistant", contentType: "tool_call", text: "pair-2-tail" },
+        user(HASH_B, "x"),
+      ],
+      onePriorState,
+    );
+    assert.deepEqual(
+      onePrior.messages.map((m) => m.id),
+      [USER0, HASH_A, `${HASH_A}#p1`, `${HASH_A}_1`, `${HASH_A}_1#p1`, HASH_B],
+      "prior-held first occurrence stays bare while second occurrence mints cleanly as A_1/A_1#p1",
+    );
+  });
 });
