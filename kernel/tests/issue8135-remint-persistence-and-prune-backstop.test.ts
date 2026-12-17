@@ -1486,4 +1486,103 @@ describe("issue #8135: remint persistence across turns & prune signed-lead backs
     );
     assert.equal(Object.keys(turn.state.remintBindings ?? {}).length, 4);
   });
+
+  it("P1-2: processTurn Pass A pre-reserves pinned/non-moving targets so mixed [raw A, pinned A_1] never yields [A_1, A_1]", () => {
+    const state = createInitialState();
+    state.blocks.push(activeBlock("b1", [HASH_A]));
+    state.remintBindings = {
+      [HASH_A]: `${HASH_A}_1`,
+      [`${HASH_A}_1`]: `${HASH_A}_2`,
+    };
+    state.lastPassIds = [USER0, `${HASH_A}_1`, `${HASH_A}_2`];
+    const [pinnedA1] = applyRemintBindings([user(HASH_A, "already-projected")], state);
+    assert.equal(pinnedA1!.id, `${HASH_A}_1`);
+
+    const mixedRes = remintCoveredLiveIdsWithBindings(
+      [user(USER0, "open"), user(HASH_A, "raw-a"), pinnedA1!],
+      state,
+    );
+    const mixedIds = mixedRes.messages.map((m) => m.id);
+    assert.equal(
+      new Set(mixedIds).size,
+      mixedIds.length,
+      `Pass A must never collide mixed [raw A, pinned A_1] into duplicates: ${JSON.stringify(mixedIds)}`,
+    );
+
+    // Also verify cloned [raw A, A_1] under single binding { A: A_1 } never collides.
+    const singleState = createInitialState();
+    singleState.blocks.push(activeBlock("b1", [HASH_A]));
+    singleState.remintBindings = { [HASH_A]: `${HASH_A}_1` };
+    singleState.lastPassIds = [USER0, `${HASH_A}_1`];
+    const clonedRes = remintCoveredLiveIdsWithBindings(
+      [user(USER0, "open"), user(HASH_A, "raw-a"), user(`${HASH_A}_1`, "cloned-a1")],
+      singleState,
+    );
+    const clonedIds = clonedRes.messages.map((m) => m.id);
+    assert.equal(
+      new Set(clonedIds).size,
+      clonedIds.length,
+      `cloned [raw A, A_1] must never collide into [A_1, A_1]: ${JSON.stringify(clonedIds)}`,
+    );
+  });
+
+  it("P1-3: un-suffixed head A + A#p1 sibling parts stay unified in both keep and mint directions", () => {
+    // Direction 1: head `A` is in prior, sibling `A#p1` is not -> BOTH stay bare.
+    const keepState = createInitialState();
+    keepState.blocks.push(activeBlock("b1", [HASH_A]));
+    keepState.lastPassIds = [USER0, HASH_A];
+    const kept = remintCoveredLiveIdsWithBindings(
+      [
+        user(USER0, "open"),
+        { id: HASH_A, role: "assistant", contentType: "text", text: "head part" },
+        { id: `${HASH_A}#p1`, role: "assistant", contentType: "tool-call", text: "part 1" },
+        user(HASH_B, "after"),
+      ],
+      keepState,
+    );
+    assert.deepEqual(
+      kept.messages.map((m) => m.id),
+      [USER0, HASH_A, `${HASH_A}#p1`, HASH_B],
+      "un-suffixed head A in prior must keep sibling A#p1 unified without splitting into A / A_1#p1",
+    );
+    assert.equal(kept.bindings, undefined);
+
+    // Direction 2: sibling `A#p1` is in prior, head `A` is not -> BOTH stay bare.
+    const keepReverse = createInitialState();
+    keepReverse.blocks.push(activeBlock("b1", [HASH_A]));
+    keepReverse.lastPassIds = [USER0, `${HASH_A}#p1`];
+    const keptRev = remintCoveredLiveIdsWithBindings(
+      [
+        user(USER0, "open"),
+        { id: HASH_A, role: "assistant", contentType: "text", text: "head part" },
+        { id: `${HASH_A}#p1`, role: "assistant", contentType: "tool-call", text: "part 1" },
+        user(HASH_B, "after"),
+      ],
+      keepReverse,
+    );
+    assert.deepEqual(
+      keptRev.messages.map((m) => m.id),
+      [USER0, HASH_A, `${HASH_A}#p1`, HASH_B],
+    );
+    assert.equal(keptRev.bindings, undefined);
+
+    // Direction 3: brand-new duplicate `[A, A#p1]` (neither in prior) -> BOTH mint onto A_1 / A_1#p1.
+    const mintState = createInitialState();
+    mintState.blocks.push(activeBlock("b1", [HASH_A]));
+    mintState.lastPassIds = [USER0];
+    const minted = remintCoveredLiveIdsWithBindings(
+      [
+        user(USER0, "open"),
+        { id: HASH_A, role: "assistant", contentType: "text", text: "head part" },
+        { id: `${HASH_A}#p1`, role: "assistant", contentType: "tool-call", text: "part 1" },
+        user(HASH_B, "after"),
+      ],
+      mintState,
+    );
+    assert.deepEqual(
+      minted.messages.map((m) => m.id),
+      [USER0, `${HASH_A}_1`, `${HASH_A}_1#p1`, HASH_B],
+    );
+    assert.deepEqual(minted.bindings, { [HASH_A]: `${HASH_A}_1` });
+  });
 });

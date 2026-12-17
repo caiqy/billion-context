@@ -909,19 +909,65 @@ export function remintCoveredLiveIdsWithBindings(
           }
         }
 
+        // P1-2: pre-pin already-resolved WeakMap instances in this cluster
+        // BEFORE Pass A assigns any binding, so mixed `[raw A, pinned A_1]`
+        // NEVER moves `raw A` onto `A_1` and produces duplicate `[A_1, A_1]`.
+        // (Un-pinned `[raw A, A_1]` — such as a genuine second identical
+        // message derived in-pass — still lets `raw A -> A_1` displace `A_1`
+        // to `A_2` in Pass B, also keeping every id strictly unique.)
+        const exactCountsInGroup = new Map<string, number>();
+        const exactLastIdxInGroup = new Map<string, number>();
         for (const i of idxs) {
-          const m = messages[i]!;
-          if (hasAnyPrevBinding && RESOLVED_MESSAGE_SIG.get(m) === prevSig) {
-            boundIndices.add(i);
-            const curBase = baseIdOf(m.id);
-            usedTargets.add(curBase);
-            usedFullIds.add(m.id);
-            continue;
+          const id = messages[i]!.id;
+          exactCountsInGroup.set(id, (exactCountsInGroup.get(id) ?? 0) + 1);
+          exactLastIdxInGroup.set(id, i);
+        }
+
+        const resolvePassATarget = (rawBase: string): string | undefined => {
+          if (alignedTargetByRawBase !== null) {
+            return alignedTargetByRawBase.get(rawBase);
           }
+          if (
+            prevBindings &&
+            Object.prototype.hasOwnProperty.call(prevBindings, rawBase)
+          ) {
+            return prevBindings[rawBase];
+          }
+          return undefined;
+        };
+
+        if (hasAnyPrevBinding) {
+          for (const i of idxs) {
+            const m = messages[i]!;
+            if (RESOLVED_MESSAGE_SIG.get(m) === prevSig) {
+              boundIndices.add(i);
+              const curBase = baseIdOf(m.id);
+              usedTargets.add(curBase);
+              usedFullIds.add(m.id);
+            }
+          }
+        }
+
+        for (const i of idxs) {
+          if (boundIndices.has(i)) continue;
+          const m = messages[i]!;
           const id = m.id;
           const rawBase = baseIdOf(id);
           const hash = id.indexOf("#");
           const tail = hash > 0 ? id.slice(hash) : "";
+
+          // When the exact same covered raw id appears multiple times in one
+          // pass (e.g. historical prefix echo + trailing live duplicate), keep
+          // earlier echoed/prior-held occurrences bare so the trailing live
+          // duplicate binds cleanly onto the established target.
+          if (
+            (exactCountsInGroup.get(id) ?? 0) > 1 &&
+            exactLastIdxInGroup.get(id) !== i &&
+            coveredBases.has(rawBase) &&
+            (echoedIndices.has(i) || prior.has(id))
+          ) {
+            continue;
+          }
 
           const siblingTarget = boundTargetByRawBase.get(rawBase);
           if (siblingTarget !== undefined) {
@@ -936,16 +982,7 @@ export function remintCoveredLiveIdsWithBindings(
             }
           }
 
-          let targetBase: string | undefined;
-          if (alignedTargetByRawBase !== null) {
-            targetBase = alignedTargetByRawBase.get(rawBase);
-          } else if (
-            prevBindings &&
-            Object.prototype.hasOwnProperty.call(prevBindings, rawBase)
-          ) {
-            targetBase = prevBindings[rawBase];
-          }
-
+          const targetBase = resolvePassATarget(rawBase);
           if (targetBase === undefined || targetBase === rawBase) {
             continue;
           }
@@ -984,20 +1021,26 @@ export function remintCoveredLiveIdsWithBindings(
       liveIds.add(baseIdOf(next[i]!.id));
     }
 
-    // P1-B: group remaining unbound indices by logical instance (`rawBase`
-    // with distinct `#tail` sub-messages) so sibling sub-messages make ONE
-    // unified keep-vs-mint decision instead of splitting `A#0` / `A_1#1` when
-    // only `A#0` was present in `prior`.
+    // P1-B / P1-3: group remaining unbound indices by logical instance
+    // (`rawBase` that has at least one `#tail` sibling, covering BOTH
+    // `A#0`/`A#1` AND real host encoding un-suffixed head `A` + `A#p1`) so
+    // all sibling parts make ONE unified keep-vs-mint decision instead of
+    // splitting `A` / `A_1#p1` or `A#0` / `A_1#1`.
+    const rawBasesWithPartSiblings = new Set<string>();
+    for (const i of idxs) {
+      if (boundIndices.has(i)) continue;
+      const id = messages[i]!.id;
+      if (id.includes("#")) rawBasesWithPartSiblings.add(baseIdOf(id));
+    }
     const priorHeldRawBases = new Set<string>();
     const echoedRawBases = new Set<string>();
     for (const i of idxs) {
       if (boundIndices.has(i)) continue;
       const id = messages[i]!.id;
       const rb = baseIdOf(id);
-      if (id.includes("#")) {
-        if (prior.has(id)) priorHeldRawBases.add(rb);
-        if (echoedIndices.has(i)) echoedRawBases.add(rb);
-      }
+      if (!rawBasesWithPartSiblings.has(rb)) continue;
+      if (prior.has(id)) priorHeldRawBases.add(rb);
+      if (echoedIndices.has(i)) echoedRawBases.add(rb);
     }
 
     const mintedTargetByRawBase = new Map<string, string>();
@@ -1031,9 +1074,13 @@ export function remintCoveredLiveIdsWithBindings(
           }
         }
         if (echoedIndices.has(i)) continue;
-        if (tail.length > 0 && (priorHeldRawBases.has(rawBase) || echoedRawBases.has(rawBase))) {
-          // P1-B: sibling sub-message of the same logical instance (`A#0`, `A#1`)
-          // stays unified with its prior/echoed sibling instead of splitting.
+        if (
+          rawBasesWithPartSiblings.has(rawBase) &&
+          (priorHeldRawBases.has(rawBase) || echoedRawBases.has(rawBase))
+        ) {
+          // P1-B / P1-3: all sibling parts of a multi-part logical instance
+          // (both `A#0`/`A#1` and un-suffixed head `A` + `A#p1`) stay unified
+          // with any prior-held or echoed sibling instead of splitting.
           continue;
         }
         const exactCovered = coveredBases.has(rawBase);
