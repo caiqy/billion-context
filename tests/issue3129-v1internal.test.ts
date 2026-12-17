@@ -1149,7 +1149,7 @@ test("R6-03 (P1-1B): restoring full original history alongside verified duplicat
     };
     const p1 = await runPrepare(dupOnlyBody);
     assert.equal(Object.keys(session.state.remintBindings ?? {}).length, N);
-    assert.equal((p1.body.match(/step-payload-/g) ?? []).length, N);
+    assert.equal((String(p1.body).match(/step-payload-/g) ?? []).length, N);
 
     // Step 2 & 3: client restores BOTH the full original prefix AND the legitimate
     // duplicate tail -> old block b1 MUST reactivate and wire MUST contain ONLY
@@ -1165,10 +1165,11 @@ test("R6-03 (P1-1B): restoring full original history alongside verified duplicat
     };
     for (const replay of [1, 2]) {
         const p = await runPrepare(bothBody);
+        const bodyStr = String(p.body);
         assert.equal(session.state.blocks.find((b) => b.blockId === "b1")?.active, true, `replay ${replay}: b1 must be active`);
-        assert.ok(p.body.includes("folded-step-summary"), `replay ${replay}: b1 summary must appear on wire`);
+        assert.ok(bodyStr.includes("folded-step-summary"), `replay ${replay}: b1 summary must appear on wire`);
         assert.equal(
-            (p.body.match(/step-payload-/g) ?? []).length,
+            (bodyStr.match(/step-payload-/g) ?? []).length,
             N,
             `replay ${replay}: wire must carry exactly ${N} duplicate payloads (no doubling to ${N * 2})`,
         );

@@ -1084,7 +1084,7 @@ test("R6-01 (P0-1): legacy DB without remintProvenance preserves 394 dormant 'a:
                 const curSeq = (H.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
                 const curMaxRid = (H.db.prepare("SELECT COALESCE(MAX(rid), 0) AS mx FROM egress_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
                 const dOps = curView.length > 0
-                    ? [{ type: "D" as const, start: curView[0]!.rid, end: curView[curView.length - 1]!.rid }]
+                    ? [{ type: "D" as const, start: curView[0]!.rid!, end: curView[curView.length - 1]!.rid! }]
                     : [];
                 let rid = curMaxRid;
                 const iOps = outMsgs.map((m, idx) => {
