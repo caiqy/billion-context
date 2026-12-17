@@ -671,6 +671,8 @@ export function rebuildEgressKstateOverlay(
                 generation: (s.generation ?? 1) as 1,
                 active: s.active,
                 ...(s.expanded === true ? { expanded: true } : {}),
+                ...(typeof s.startSeq === "number" && s.startSeq >= 1 ? { startSeq: s.startSeq } : {}),
+                ...(typeof s.endSeq === "number" && s.endSeq >= 1 ? { endSeq: s.endSeq } : {}),
             };
         });
     }

@@ -41,7 +41,7 @@ import {
 import { egressAppendTurn, egressStateView, egressStateAt, egressRowHighWater, egressMessageHighWater, EgressConcurrentWriteError } from "../src/storage/egress-state.ts";
 import { egressAppendFoldTurn } from "../src/storage/egress-fold.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
-import { createCore, createInitialState, defaultConfig, type CompressionBlock } from "acp-kernel";
+import { createCore, createInitialState, defaultConfig, type CompressionBlock, type CompressionState, type CoreMessage } from "acp-kernel";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-block-hermetic-"));
@@ -869,4 +869,279 @@ test("R5 P1-D & P2-A: steady-state zero-block ingestSession emits K on every res
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }
+});
+
+test("R6-01 (P0-1): legacy DB without remintProvenance preserves 394 dormant 'a:' bindings across SHORT -> reload -> SHORT -> FULL (warm) and SHORT -> reload -> SHORT -> reload -> FULL", () => {
+    for (const extraReloadBeforeFull of [false, true]) {
+        const H = open();
+        try {
+            const S = `sess-r6-01-${extraReloadBeforeFull ? "cold2" : "warm2"}`;
+            const N = 394;
+            const openingId = "h_0000000000000001";
+            const baseIds = Array.from({ length: N }, (_, i) => `h_${(i + 1000).toString(16).padStart(16, "0")}`);
+            const dupIds = baseIds.map((b) => `${b}_1`);
+            const doneId = "h_000000000000dddd";
+            const beforeId = "h_000000000000eeee";
+            const shortDiffId = "h_000000000000ff01";
+            const shortEndId = "h_000000000000ff02";
+
+            const makeMsg = (id: string, idx: number): CoreMessage => ({
+                id,
+                role: idx % 2 === 0 ? "user" : "assistant",
+                contentType: "text",
+                text: `msg-${id}`,
+            });
+
+            // 1. Seed legacy DB (NO remintProvenance in kstate_json!) with 394 live _1 targets.
+            const legacyBindings: Record<string, string> = {};
+            for (let i = 0; i < N; i++) legacyBindings[baseIds[i]!] = dupIds[i]!;
+            const initOps = [
+                { type: "I" as const, rid: 1, after: null, msgid: "", tokens: 5, typeTag: "text", role: "user", bytes: JSON.stringify(makeMsg(openingId, 0)) },
+                ...dupIds.map((id, i) => ({
+                    type: "I" as const,
+                    rid: i + 2,
+                    after: i === 0 ? 1 : i + 1,
+                    msgid: "",
+                    tokens: 5,
+                    typeTag: "text",
+                    role: i % 2 === 0 ? "assistant" : "user",
+                    bytes: JSON.stringify(makeMsg(id, i + 1)),
+                })),
+                { type: "I" as const, rid: N + 2, after: N + 1, msgid: "", tokens: 5, typeTag: "text", role: "assistant", bytes: JSON.stringify(makeMsg(doneId, 1)) },
+                { type: "I" as const, rid: N + 3, after: N + 2, msgid: "", tokens: 5, typeTag: "text", role: "user", bytes: JSON.stringify(makeMsg(beforeId, 0)) },
+            ];
+            egressAppendTurn(H.db, S, initOps, 1_000, { baseSeq: 0 });
+            const b1: CompressionBlock = {
+                blockId: "b1",
+                tier: 1,
+                summary: "folded b1",
+                directMessageIds: [...baseIds],
+                directBlockIds: [],
+                effectiveMessageIds: [...baseIds],
+                compressedTokens: 8_000,
+                createdAt: 1_000,
+                runId: "r1",
+                active: false,
+                survivedCount: 0,
+                generation: "young",
+            };
+            egressBlockAppend(
+                H.db,
+                S,
+                [{ type: "I", blockId: "b1", snapshot: snap({ block: b1, active: false, directMessageIds: baseIds, effectiveMessageIds: baseIds }) }],
+                JSON.stringify({ remintBindings: legacyBindings }), // legacy pre-provenance sidecar!
+                1_000,
+            );
+
+            const coldLoad = (): CompressionState => {
+                const view = egressStateView(H.db, S);
+                const maxB = (H.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
+                const overlay = rebuildEgressKstateOverlay(egressBlockReplay(H.db, S, maxB), view);
+                const st = createInitialState();
+                Object.assign(st, overlay);
+                return st;
+            };
+
+            const persistEgress = (st: CompressionState, outMsgs: CoreMessage[], nowMs: number): void => {
+                const curView = egressStateView(H.db, S);
+                const curSeq = (H.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
+                const curMaxRid = (H.db.prepare("SELECT COALESCE(MAX(rid), 0) AS mx FROM egress_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
+                const dOps = curView.length > 0
+                    ? [{ type: "D" as const, start: curView[0]!.rid, end: curView[curView.length - 1]!.rid }]
+                    : [];
+                let rid = curMaxRid;
+                const iOps = outMsgs.map((m, idx) => {
+                    rid++;
+                    return {
+                        type: "I" as const,
+                        rid,
+                        after: idx === 0 ? null : rid - 1,
+                        msgid: "",
+                        tokens: 5,
+                        typeTag: "text",
+                        role: m.role,
+                        bytes: JSON.stringify(m),
+                    };
+                });
+                egressAppendFoldTurn(
+                    H.db,
+                    S,
+                    [...dOps, ...iOps],
+                    nowMs,
+                    { baseSeq: curSeq },
+                    { ops: [{ type: "K" }], kstateJson: serializeKstateResidual(st) },
+                );
+            };
+
+            const shortTurn: CoreMessage[] = [
+                makeMsg(openingId, 0),
+                makeMsg(shortDiffId, 1),
+                makeMsg(shortEndId, 0),
+            ];
+            const fullTurn: CoreMessage[] = [
+                makeMsg(openingId, 0),
+                ...baseIds.map((b, i) => makeMsg(b, i + 1)),
+                makeMsg(doneId, 1),
+                makeMsg(beforeId, 0),
+            ];
+            const core = createCore();
+            const cfg = defaultConfig(200_000);
+            const runTurn = (msgs: CoreMessage[], st: CompressionState) =>
+                core.processTurn({ messages: msgs, state: st, config: cfg, tokenCount: 10_000 });
+
+            // Step 1: initial cold reload of legacy DB -> 394 bindings, no provenance yet.
+            let state = coldLoad();
+            assert.equal(Object.keys(state.remintBindings ?? {}).length, N);
+
+            // Step 2: First SHORT -> preserves 394 bindings as dormant `a:`, persists K.
+            const tShort1 = runTurn(shortTurn, state);
+            state = tShort1.state;
+            assert.equal(Object.keys(state.remintBindings ?? {}).length, N);
+            assert.equal(state.remintProvenance?.[baseIds[0]!], `a:${dupIds[0]!}`);
+            persistEgress(state, tShort1.messages, 2_000);
+
+            // Step 3: SQLite cold reload -> 394 dormant `a:` bindings restored (`br === null`!).
+            state = coldLoad();
+            assert.equal(Object.keys(state.remintBindings ?? {}).length, N);
+            assert.equal(state.messageRefs.byRaw[dupIds[0]!], undefined, "dormant target has no live ref after SHORT reload");
+
+            // Step 4: Second SHORT -> establishes `lastPassIds` (warm!) while targets remain dormant (`br === null`).
+            const tShort2 = runTurn(shortTurn, state);
+            state = tShort2.state;
+            assert.equal(Object.keys(state.remintBindings ?? {}).length, N);
+            persistEgress(state, tShort2.messages, 3_000);
+
+            if (extraReloadBeforeFull) {
+                state = coldLoad();
+            }
+
+            // Step 5: FULL replay -> ALL 394 bindings & visible `_1` messages MUST survive!
+            const tFull1 = runTurn(fullTurn, state);
+            state = tFull1.state;
+            assert.equal(Object.keys(state.remintBindings ?? {}).length, N, "all 394 legacy dormant bindings must survive FULL");
+            const visibleDups1 = tFull1.messages.filter((m) => m.id.endsWith("_1"));
+            assert.equal(visibleDups1.length, N, "all 394 _1 messages must remain visible on wire");
+            assert.equal(state.blocks.find((b) => b.blockId === "b1")?.active, false);
+
+            // Step 6: Second consecutive FULL replay -> still all 394 preserved!
+            const tFull2 = runTurn(fullTurn, state);
+            assert.equal(Object.keys(tFull2.state.remintBindings ?? {}).length, N, "second FULL must keep all 394 bindings");
+            assert.equal(tFull2.messages.filter((m) => m.id.endsWith("_1")).length, N);
+        } finally { close(H); }
+    }
+});
+
+test("R6-02 (P1-1A): legacy polluted 394 bindings across 5 blocks self-heal after SQLite cold reload instead of upgrading to 'v:'", () => {
+    const H = open();
+    try {
+        const S = "sess-r6-02-polluted";
+        const N = 394;
+        const blockSizes = [80, 80, 80, 80, 74];
+        const openingId = "h_0000000000000001";
+        const baseIds = Array.from({ length: N }, (_, i) => `h_${(i + 2000).toString(16).padStart(16, "0")}`);
+        const pollutedIds = baseIds.map((b) => `${b}_1`);
+        const tailIds = Array.from({ length: 4 }, (_, i) => `h_${(i + 9000).toString(16).padStart(16, "0")}`);
+
+        const makeMsg = (id: string, idx: number): CoreMessage => ({
+            id,
+            role: idx % 2 === 0 ? "user" : "assistant",
+            contentType: "text",
+            text: `msg-${id}`,
+        });
+
+        // Build legacy polluted SQLite view:
+        // - opening at rid 1 (m00001)
+        // - 4 tail messages originally issued at rid 396..399 (m00396..m00399)
+        // - 394 polluted _1 messages double-minted later at rid 436..829 (m00436..m00829)
+        const initOps = [
+            { type: "I" as const, rid: 1, after: null, msgid: "", tokens: 5, typeTag: "text", role: "user", bytes: JSON.stringify(makeMsg(openingId, 0)) },
+            ...pollutedIds.map((id, i) => ({
+                type: "I" as const,
+                rid: 436 + i,
+                after: i === 0 ? 1 : 436 + i - 1,
+                msgid: "",
+                tokens: 5,
+                typeTag: "text",
+                role: i % 2 === 0 ? "assistant" : "user",
+                bytes: JSON.stringify(makeMsg(id, i + 1)),
+            })),
+            ...tailIds.map((id, i) => ({
+                type: "I" as const,
+                rid: 396 + i,
+                after: i === 0 ? 436 + N - 1 : 396 + i - 1,
+                msgid: "",
+                tokens: 5,
+                typeTag: "text",
+                role: i % 2 === 0 ? "user" : "assistant",
+                bytes: JSON.stringify(makeMsg(id, i)),
+            })),
+        ];
+        egressAppendTurn(H.db, S, initOps, 1_000, { baseSeq: 0 });
+
+        const pollutedBindings: Record<string, string> = {};
+        for (let i = 0; i < N; i++) pollutedBindings[baseIds[i]!] = pollutedIds[i]!;
+        let offset = 0;
+        const blockOps = blockSizes.map((sz, idx) => {
+            const slice = baseIds.slice(offset, offset + sz);
+            const blockId = `b${idx + 1}`;
+            const blk: CompressionBlock = {
+                blockId,
+                tier: 1,
+                summary: `summary-${blockId}`,
+                directMessageIds: [...slice],
+                directBlockIds: [],
+                effectiveMessageIds: [...slice],
+                compressedTokens: sz * 20,
+                createdAt: 1_000,
+                runId: "r1",
+                active: false,
+                survivedCount: 0,
+                generation: "young",
+            };
+            offset += sz;
+            return {
+                type: "I" as const,
+                blockId,
+                snapshot: snap({ block: blk, active: false, directMessageIds: slice, effectiveMessageIds: slice }),
+            };
+        });
+        egressBlockAppend(H.db, S, blockOps, JSON.stringify({ remintBindings: pollutedBindings }), 1_000);
+
+        // Cold reload from SQLite (lastPassIds is undefined, no provenance!)
+        const view = egressStateView(H.db, S);
+        const maxB = (H.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
+        const overlay = rebuildEgressKstateOverlay(egressBlockReplay(H.db, S, maxB), view);
+        let state = createInitialState();
+        Object.assign(state, overlay);
+        assert.equal(Object.keys(state.remintBindings ?? {}).length, N);
+
+        const fullInput: CoreMessage[] = [
+            makeMsg(openingId, 0),
+            ...baseIds.map((b, i) => makeMsg(b, i + 1)),
+            ...tailIds.map((t, i) => makeMsg(t, i)),
+        ];
+        const core = createCore();
+        const cfg = defaultConfig(200_000);
+
+        // Turn 1 (cold, !hasPriorPass): conservative retention, MUST NOT upgrade to `v:`!
+        const t1 = core.processTurn({ messages: fullInput, state, config: cfg, tokenCount: 50_000 });
+        state = t1.state;
+        for (const b of baseIds.slice(0, 5)) {
+            assert.notEqual(
+                state.remintProvenance?.[b],
+                `v:${b}_1`,
+                "unverified legacy polluted binding MUST NOT be upgraded to verified 'v:' on replay",
+            );
+        }
+
+        // Turns 2, 3, 4: positive double-mint timeline proof revokes all 394 polluted
+        // bindings and reactivates all 5 historical blocks!
+        for (const turn of [2, 3, 4]) {
+            const res = core.processTurn({ messages: fullInput, state, config: cfg, tokenCount: 50_000 });
+            state = res.state;
+            assert.equal(Object.keys(state.remintBindings ?? {}).length, 0, `Turn ${turn}: polluted bindings must be cleared`);
+            assert.equal(state.blocks.filter((b) => b.active).length, 5, `Turn ${turn}: all 5 historical blocks must reactivate`);
+            assert.equal(res.messages.length, 10, `Turn ${turn}: opening + 5 summaries + 4 tail = 10 outbound messages`);
+        }
+    } finally { close(H); }
 });

@@ -411,12 +411,13 @@ function collectHistoricalEchoIndices(
 
     let isPollutedInactive = false;
     if (!block.active) {
-      // P1-C: restricted self-heal for an inactive block ONLY when it was NOT
-      // explicitly expanded/retired, is NOT superseded by active coverage, AND
-      // carries strong evidence of prior remint pollution (majority of its
-      // bases have stale un-covered bindings in `prevBindings` and `hasPriorPass`
-      // is present so cold-restart legitimate bindings are never revoked).
-      if (!hasPriorPass || !prevBindings) {
+      // P1-C / R6-03: allow inactive non-expanded/non-retired blocks with
+      // established `prevBindings` into historical echo detection (both warm
+      // and cold) so restored original prefixes before a naturally-seated
+      // duplicate tail (`[original, b1..., done, before, dup_1...]`) are
+      // recognized as echoes. Actual binding revocation STILL requires
+      // `hasPriorPass` AND positive per-point `provenPollutedPoints`.
+      if (!prevBindings) {
         continue;
       }
       const uniqueInactive = new Set<string>();
@@ -455,6 +456,35 @@ function collectHistoricalEchoIndices(
       if (r !== null) {
         if (minRef === null || r < minRef) minRef = r;
         if (maxRef === null || r > maxRef) maxRef = r;
+      }
+    }
+    // R6-02: fall back to the block's persisted birth ref/seq coordinates when
+    // folded bare IDs are no longer present in `messageRefs.byRaw` (e.g. after
+    // cold SQLite egress reload of deactivated blocks).
+    if (maxRef === null) {
+      const endRefSeq =
+        typeof block.endRef === "string" ? refToIndex(block.endRef) : null;
+      if (endRefSeq !== null) {
+        maxRef = endRefSeq;
+      } else if (
+        typeof block.endSeq === "number" &&
+        Number.isInteger(block.endSeq) &&
+        block.endSeq >= 1
+      ) {
+        maxRef = block.endSeq;
+      }
+    }
+    if (minRef === null) {
+      const startRefSeq =
+        typeof block.startRef === "string" ? refToIndex(block.startRef) : null;
+      if (startRefSeq !== null) {
+        minRef = startRefSeq;
+      } else if (
+        typeof block.startSeq === "number" &&
+        Number.isInteger(block.startSeq) &&
+        block.startSeq >= 1
+      ) {
+        minRef = block.startSeq;
       }
     }
     if (seq.length > 0) {
@@ -591,28 +621,33 @@ function collectHistoricalEchoIndices(
     let totalIndicesInChain = 0;
     for (const pt of chain) totalIndicesInChain += pt.indices.length;
 
+    const earlierBasesBeforeChain = new Set<string>();
+    for (let j = 0; j < firstIdx; j++) {
+      earlierBasesBeforeChain.add(incomingBases[j]!);
+    }
+
     let minLaterRefAfterChain: number | null = null;
     let minPriorLaterRefAfterChain: number | null = null;
-    if (maxRef !== null) {
-      for (let a = refAnchorIndices.length - 1; a >= 0; a--) {
-        const j = refAnchorIndices[a]!;
-        if (j <= lastIdx) break;
-        const rj = incomingRefSeq[j]!;
-        if (rj > maxRef) {
-          if (minLaterRefAfterChain === null || rj < minLaterRefAfterChain) {
-            minLaterRefAfterChain = rj;
-          }
-          // P0-B: for destructive double-mint self-healing, the trailing anchor
-          // MUST have already existed in `state.lastPassIds` (`prior`) at this
-          // position — a brand-new occurrence of a common old phrase (`done`,
-          // `ok`, `before`) appended in THIS turn cannot prove historical
-          // double-minting.
-          if (
-            prior.has(messages[j]!.id) &&
-            (minPriorLaterRefAfterChain === null || rj < minPriorLaterRefAfterChain)
-          ) {
-            minPriorLaterRefAfterChain = rj;
-          }
+    const minAnchorFloor = maxRef !== null ? maxRef : 1;
+    for (let a = refAnchorIndices.length - 1; a >= 0; a--) {
+      const j = refAnchorIndices[a]!;
+      if (j <= lastIdx) break;
+      const baseJ = incomingBases[j]!;
+      if (posByBase.has(baseJ) || allCandidateCoveredBases.has(baseJ)) continue;
+      const rj = incomingRefSeq[j]!;
+      if (rj > minAnchorFloor) {
+        if (maxRef !== null && (minLaterRefAfterChain === null || rj < minLaterRefAfterChain)) {
+          minLaterRefAfterChain = rj;
+        }
+        // P0-B / R6-02: for destructive double-mint self-healing, the trailing
+        // anchor MUST have already existed in `state.lastPassIds` (`prior`) and
+        // NOT be a repeated echo of an earlier pre-chain message (`done`/`before`).
+        if (
+          prior.has(messages[j]!.id) &&
+          !earlierBasesBeforeChain.has(baseJ) &&
+          (minPriorLaterRefAfterChain === null || rj < minPriorLaterRefAfterChain)
+        ) {
+          minPriorLaterRefAfterChain = rj;
         }
       }
     }
@@ -647,20 +682,17 @@ function collectHistoricalEchoIndices(
       }
     }
 
-    // P0-1 / P0-3 / P2-1: per-point live-ledger protection for established Pass A
-    // bindings (linear two-pointer sweep over `refAnchorIndices`).
-    // 1. If a bound target (`_1`) already holds a live ref `br` in
-    //    `messageRefs.byRaw`, self-healing it requires POSITIVE double-minting
-    //    proof that a later anchor existed STRICTLY BETWEEN the block's bare
-    //    refs and the reminted target (`maxRef < minLaterRefAfterChain < br`) —
-    //    holding identically whether the block is active OR was deactivated by
-    //    syncBlocks. Normal subsequent Q&A appends always receive refs strictly
-    //    AFTER `br`, so Turn 2/3/N appends can NEVER retroactively revoke a
-    //    legitimate binding.
-    // 2. Even when double-mint timeline proof holds, any non-block live anchor
-    //    strictly before `pt.startIdx` with `rj < br` (including a truncated
-    //    post-opening anchor `r0 > 1` at index 0) protects `pt`.
-    const protectedSelfHealPoints = new Set<number>();
+    // P0-1 / P0-B / R6-01 / R6-02: explicit POSITIVE pollution authorization
+    // (`provenPollutedPoints`) with four-state disposition:
+    // - "verified": `prevProvenance[base] === "v:<bound>"` -> NEVER polluted.
+    // - "dormant": `br === null` (e.g. legacy `a:` binding whose target aged
+    //   out of a short view across reload) -> ZERO pollution proof, NEVER revoke!
+    // - "legacy-unknown": missing double-mint timeline proof or shielded by an
+    //   earlier external live anchor (`minExternalPreRef < br`) -> NEVER revoke!
+    // - "proven-polluted": unverified binding with a live `br` strictly newer
+    //   than a confirmed prior post-chain tail anchor (`minAnchorFloor < r_tail < br`)
+    //   and no shielding pre-chain external anchor -> authorized to self-heal.
+    const provenPollutedPoints = new Set<number>();
     const prevProvenance = state.remintProvenance;
     if (prevBindings) {
       let anchorPtr = 0;
@@ -675,7 +707,9 @@ function collectHistoricalEchoIndices(
           anchorPtr++;
           const rj = incomingRefSeq[j]!;
           if (j === 0 && rj <= 1) continue;
-          if (posByBase.has(incomingBases[j]!)) continue;
+          if (posByBase.has(incomingBases[j]!) || allCandidateCoveredBases.has(incomingBases[j]!)) {
+            continue;
+          }
           if (echoed.has(j)) continue;
           if (minExternalPreRef === null || rj < minExternalPreRef) {
             minExternalPreRef = rj;
@@ -683,27 +717,34 @@ function collectHistoricalEchoIndices(
         }
         const bound = prevBindings[pt.base];
         if (typeof bound !== "string" || bound === pt.base) continue;
-        // P0-B: a binding already proven clean at birth (minted by Pass B or
-        // observed clean on a warm pass) can NEVER be retroactively revoked as
-        // legacy double-minting pollution on a later turn when a common phrase
-        // like `"done"` or `"before"` recurs.
+        // Disposition "verified": never retroactively revoke proven-clean births.
         if (isProvenanceVerified(prevProvenance, pt.base, bound)) {
-          protectedSelfHealPoints.add(c);
           continue;
         }
+        // Disposition "dormant" / "legacy-unknown": absent live ref means zero
+        // timeline evidence of double-minting — NEVER treat missing ref as pollution
+        // when the binding is attested dormant (`a:`) OR the ledger carries live refs.
+        // Only an un-rebuilt unattested legacy fixture with an empty ref ledger
+        // whose polluted target appeared in `prior` (`lastPassIds`) may self-heal.
         const br = refSeqByBase.get(bound) ?? null;
-        if (br === null) continue;
-        const hasDoubleMintTimelineProof =
-          maxRef !== null &&
-          minPriorLaterRefAfterChain !== null &&
-          minPriorLaterRefAfterChain < br;
-        if (!hasDoubleMintTimelineProof) {
-          protectedSelfHealPoints.add(c);
+        if (br === null) {
+          if (
+            refSeqByBase.size === 0 &&
+            !isProvenanceAttested(prevProvenance, pt.base, bound) &&
+            prior.has(bound)
+          ) {
+            provenPollutedPoints.add(c);
+          }
           continue;
         }
-        if (minExternalPreRef !== null && minExternalPreRef < br) {
-          protectedSelfHealPoints.add(c);
-        }
+        const hasDoubleMintTimelineProof =
+          minPriorLaterRefAfterChain !== null &&
+          minPriorLaterRefAfterChain < br &&
+          (maxRef === null || minPriorLaterRefAfterChain > maxRef);
+        if (!hasDoubleMintTimelineProof) continue;
+        if (minExternalPreRef !== null && minExternalPreRef < br) continue;
+        // Disposition "proven-polluted": positive authorization to self-heal.
+        provenPollutedPoints.add(c);
       }
     }
 
@@ -716,7 +757,7 @@ function collectHistoricalEchoIndices(
       hasLaterRefAnchor,
       unknownBeforeFirst: unknownBetween(0, firstIdx),
       unknownInsideChain: unknownBetween(firstIdx, lastIdx + 1),
-      protectedSelfHealPoints,
+      provenPollutedPoints,
     };
   };
 
@@ -754,7 +795,7 @@ function collectHistoricalEchoIndices(
       for (let c = 0; c < fit.chain.length; c++) {
         const pt = fit.chain[c]!;
         const allowPointSelfHeal =
-          eligibleForSelfHeal && !fit.protectedSelfHealPoints.has(c);
+          eligibleForSelfHeal && fit.provenPollutedPoints.has(c);
         for (const idx of pt.indices) {
           echoed.add(idx);
           if (allowPointSelfHeal) selfHeal.add(idx);
@@ -789,7 +830,7 @@ function collectHistoricalEchoIndices(
     for (let c = 0; c < fit.chain.length; c++) {
       const pt = fit.chain[c]!;
       const allowPointSelfHeal =
-        eligibleForSelfHeal && !fit.protectedSelfHealPoints.has(c);
+        eligibleForSelfHeal && fit.provenPollutedPoints.has(c);
       for (const idx of pt.indices) {
         echoed.add(idx);
         if (allowPointSelfHeal) selfHeal.add(idx);
@@ -1260,10 +1301,12 @@ export function remintCoveredLiveIdsWithBindings(
         }
         for (const [rb, tb] of prevGroupBindings) {
           if (nextBindings[rb] === undefined) nextBindings[rb] = tb;
-          nextProvenance[rb] =
-            hasPriorPass || isProvenanceVerified(prevProvenance, rb, tb)
-              ? `v:${tb}`
-              : `a:${tb}`;
+          // P1-1A: NEVER promote an unverified legacy binding to `"v:"` solely
+          // because `hasPriorPass` is true — only Pass B birth minting confers
+          // `"v:"` verified provenance; replay preserves existing tier verbatim.
+          nextProvenance[rb] = isProvenanceVerified(prevProvenance, rb, tb)
+            ? `v:${tb}`
+            : `a:${tb}`;
           const multi = prevMultiBindings?.[rb];
           if (multi && multi.length >= 2) {
             nextMultiBindings[rb] = [...multi];
@@ -1346,6 +1389,58 @@ export function remintCoveredLiveIdsWithBindings(
               }
               deferredSeatedKeys.add(rb);
             }
+          }
+        }
+
+        // R6-03 (P1-1B): when an echoed historical original (covered by an
+        // active or deactivated block) is restored in the SAME turn alongside a
+        // strictly later non-echoed instance ALREADY seated at its established
+        // `targetBase` (e.g. Google wire naturally assigning `_1` to the
+        // trailing legitimate duplicate `[original, b1..., done, before, dup_1...]`),
+        // keep the echoed original bare so the old block stays/reactivates active
+        // and let the trailing duplicate keep `targetBase` without pushing to `_2`.
+        if (alignedTargetByRawBase === null) {
+          for (let u = 0; u < instances.length; u++) {
+            const inst = instances[u]!;
+            if (inst.indices.some((idx) => boundIndices.has(idx))) continue;
+            const rawBase = inst.rawBase;
+            if (!coveredBases.has(rawBase) && !inactiveBases.has(rawBase)) continue;
+            if (!inst.indices.some((idx) => echoedIndices.has(idx))) continue;
+            const targetBase = resolvePassATarget(rawBase);
+            if (
+              targetBase === undefined ||
+              targetBase === rawBase ||
+              coveredBases.has(targetBase)
+            ) {
+              continue;
+            }
+            let seatedDupIdx = -1;
+            for (let u2 = u + 1; u2 < instances.length; u2++) {
+              const cand = instances[u2]!;
+              if (cand.rawBase !== targetBase) continue;
+              if (cand.indices.some((idx) => boundIndices.has(idx))) continue;
+              if (cand.indices.some((idx) => echoedIndices.has(idx))) continue;
+              seatedDupIdx = u2;
+              break;
+            }
+            if (seatedDupIdx === -1) continue;
+            // Seat the echoed original in-place (bare) and seat the trailing
+            // duplicate in-place (`targetBase`), preserving binding + provenance.
+            for (const idx of inst.indices) {
+              boundIndices.add(idx);
+              usedFullIds.add(messages[idx]!.id);
+            }
+            const dupInst = instances[seatedDupIdx]!;
+            usedTargets.add(targetBase);
+            for (const idx of dupInst.indices) {
+              boundIndices.add(idx);
+              usedFullIds.add(messages[idx]!.id);
+            }
+            recordAssignedTarget(
+              rawBase,
+              targetBase,
+              isProvenanceVerified(prevProvenance, rawBase, targetBase),
+            );
           }
         }
 
@@ -1454,8 +1549,9 @@ export function remintCoveredLiveIdsWithBindings(
             usedFullIds.add(minted);
             touchedIndices.add(idx);
           }
-          const verified =
-            hasPriorPass || isProvenanceVerified(prevProvenance, rawBase, targetBase);
+          // P1-1A: preserve verified provenance only when already verified at
+          // birth; NEVER upgrade legacy/attested bindings to `"v:"` on warm replay.
+          const verified = isProvenanceVerified(prevProvenance, rawBase, targetBase);
           recordAssignedTarget(rawBase, targetBase, verified);
           changed = true;
         }

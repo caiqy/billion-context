@@ -1056,3 +1056,121 @@ test("R5 P0-B: prepareGoogle preserves verified remintBindings when old 'done'/'
         else process.env.BILI_FOLD_RECONCILE = savedMode;
     }
 });
+
+test("R6-03 (P1-1B): restoring full original history alongside verified duplicate tail reactivates old block without doubling to _2", async () => {
+    const core = createCore();
+    const cfg = defaultConfig(200_000);
+    const session = getSession(`r6-03-coexist-${Date.now()}`);
+    const N = 24;
+    const origParts = Array.from({ length: N }, (_, i) => ({
+        role: i % 2 === 0 ? ("model" as const) : ("user" as const),
+        parts: [{ text: `step-payload-${i}` }],
+    }));
+    const baseHistory: GoogleRequestBody = {
+        contents: [
+            { role: "user", parts: [{ text: "original-opening" }] },
+            ...origParts,
+            { role: "model", parts: [{ text: "done-anchor" }] },
+            { role: "user", parts: [{ text: "before-anchor" }] },
+        ],
+    };
+    const converted = googleToCore(baseHistory).msgs;
+    session.state.blocks.push({
+        blockId: "b1",
+        tier: 1,
+        summary: "folded-step-summary",
+        directMessageIds: converted.slice(1, 1 + N).map((m) => m.id),
+        directBlockIds: [],
+        effectiveMessageIds: converted.slice(1, 1 + N).map((m) => m.id),
+        compressedTokens: 1_200,
+        createdAt: Date.now(),
+        runId: "r1",
+        active: true,
+        survivedCount: 0,
+        generation: "young",
+    });
+    converted.forEach((m, i) => {
+        const ref = `m${String(i + 1).padStart(5, "0")}`;
+        session.state.messageRefs.byRaw[m.id] = ref;
+        session.state.messageRefs.byRef[ref] = m.id;
+    });
+    session.state.lastPassIds = [converted[0]!.id, converted[1 + N]!.id, converted[2 + N]!.id];
+
+    const fakeOpts = {
+        port: 0,
+        host: "127.0.0.1",
+        upstream: "http://127.0.0.1",
+        routes: {},
+        modelContextLimit: 200_000,
+        kernelConfig: cfg,
+        compress: { injectTool: true, injectNudge: false },
+        sessionHeader: "x-acp-session",
+        log: false,
+        debug: false,
+        passthrough: false,
+        autoUpdate: false,
+        compat: { roles: {} },
+        streamErrorShape: "protocol",
+        passthroughSource: null,
+        autoRestartOnUpdate: false,
+        updateTag: "latest",
+        advisoryCheck: false,
+        releaseNotesCheck: false,
+        mitm: { enabled: false, domains: [] },
+    } as unknown as ProxyOptions;
+    const fakeReq = { headers: {}, url: "/v1internal:streamGenerateContent?alt=sse" } as unknown as http.IncomingMessage;
+    const runPrepare = (body: GoogleRequestBody) =>
+        prepareGoogle(
+            body,
+            fakeOpts,
+            core,
+            cfg,
+            defaultPrompts,
+            sanitizePackSurface({}),
+            () => {},
+            session,
+            false,
+            200_000,
+            "gemini-4-neon-xhigh",
+            true,
+            true,
+            "http://127.0.0.1",
+            fakeReq,
+        );
+
+    // Step 1: legitimate duplicate without original prefix -> mints N verified `_1` bindings.
+    const dupOnlyBody: GoogleRequestBody = {
+        contents: [
+            { role: "user", parts: [{ text: "original-opening" }] },
+            { role: "model", parts: [{ text: "done-anchor" }] },
+            { role: "user", parts: [{ text: "before-anchor" }] },
+            ...origParts,
+        ],
+    };
+    const p1 = await runPrepare(dupOnlyBody);
+    assert.equal(Object.keys(session.state.remintBindings ?? {}).length, N);
+    assert.equal((p1.body.match(/step-payload-/g) ?? []).length, N);
+
+    // Step 2 & 3: client restores BOTH the full original prefix AND the legitimate
+    // duplicate tail -> old block b1 MUST reactivate and wire MUST contain ONLY
+    // ONE copy (N messages, NOT 2*N) across repeated replays!
+    const bothBody: GoogleRequestBody = {
+        contents: [
+            { role: "user", parts: [{ text: "original-opening" }] },
+            ...origParts,
+            { role: "model", parts: [{ text: "done-anchor" }] },
+            { role: "user", parts: [{ text: "before-anchor" }] },
+            ...origParts,
+        ],
+    };
+    for (const replay of [1, 2]) {
+        const p = await runPrepare(bothBody);
+        assert.equal(session.state.blocks.find((b) => b.blockId === "b1")?.active, true, `replay ${replay}: b1 must be active`);
+        assert.ok(p.body.includes("folded-step-summary"), `replay ${replay}: b1 summary must appear on wire`);
+        assert.equal(
+            (p.body.match(/step-payload-/g) ?? []).length,
+            N,
+            `replay ${replay}: wire must carry exactly ${N} duplicate payloads (no doubling to ${N * 2})`,
+        );
+    }
+});
