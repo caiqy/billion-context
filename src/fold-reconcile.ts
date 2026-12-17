@@ -1862,13 +1862,6 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         resetFoldDriftState(session);
         return { kind: "noop", missing: 0, claims: 0, byPos: 0, byTool: 0, byTwin: 0, bySim: 0, byOrder: 0, byNorm: 0, byTurn: 0, byImage: 0, byShape: 0, reaped: 0, unmatched: 0, expectedRetired: 0 };
     }
-    // P2-C: align inbound messages onto the session's post-remint identity
-    // space before drift detection and zombie reaping so live reminted `_1`
-    // ids are recognized as present AND preserved in `liveRawIds` when
-    // reapDestroyedSubstrate prunes refs.
-    if (session.state) {
-        msgs = applyRemintBindings(msgs, session.state);
-    }
     // #2202: auxiliary side-requests (title-gen, WebSearch refinement — #1075)
     // share the conversation id but do not carry the conversation. Reconciling
     // one would roll the order backbone onto their few ids, so the NEXT real
@@ -2549,7 +2542,15 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             if (bid !== undefined && (nextCov[bid]?.z ?? 0) >= FOLD_DRIFT_ESCALATE_PASSES) ripe.add(bid);
         }
         if (ripe.size > 0) {
+            // P2-C / P0-2: keep drift detection & positional claims on the
+            // client's raw identity view above so repair never steals distinct
+            // reminted `_1` instances into an old block's coverage; expand
+            // `liveRawIds` with post-remint ids ONLY here when reaping refs so
+            // live `_1` refs are never pruned away.
             const liveRawIds = new Set(msgs.map((m) => m.id));
+            if (session.state) {
+                for (const m of applyRemintBindings(msgs, session.state)) liveRawIds.add(m.id);
+            }
             const reaped = reapDestroyedSubstrate(session, ripe, liveRawIds, opts.log ?? (() => {}));
             reapedCount = reaped.length;
             if (reapedCount > 0) {
@@ -2622,7 +2623,28 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     }
 
     if (plan.claims.size > 0 && mode === "repair") {
-        rewriteBlocks(blocks, plan.claims);
+        // P0-2 belt-and-suspenders guard: never let a drift claim hijack an
+        // established remint target (e.g. `h_..._1`) that represents a distinct
+        // live duplicate instance rather than a re-serialized covered message.
+        const staleBindings = (session.state as { remintBindings?: Record<string, string> })?.remintBindings;
+        const protectedRemintTargets = new Set<string>();
+        if (staleBindings) {
+            for (const target of Object.values(staleBindings)) {
+                if (typeof target === "string" && target.length > 0) {
+                    protectedRemintTargets.add(baseIdOf(target));
+                }
+            }
+        }
+        const safeClaims = new Map<string, string[]>();
+        for (const [oldId, targets] of plan.claims) {
+            const kept = protectedRemintTargets.size > 0
+                ? targets.filter((newId) => !protectedRemintTargets.has(baseIdOf(newId)))
+                : targets;
+            if (kept.length > 0) safeClaims.set(oldId, kept);
+        }
+        if (safeClaims.size > 0) {
+            rewriteBlocks(blocks, safeClaims);
+        }
         // The kernel pipeline runs reconcileLiveIdsNode (remintCoveredLiveIds)
         // BEFORE syncBlocks/prune: a live message whose id exactly matches a
         // covered id but was absent from the previous pass gets its id
@@ -2631,10 +2653,9 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         // "already seen live", so remint leaves them and prune strips them as
         // covered. From this pass on the kernel maintains lastPassIds itself.
         const prior = new Set(session.state?.lastPassIds ?? []);
-        const staleBindings = (session.state as { remintBindings?: Record<string, string> })?.remintBindings;
         let bindingsChanged = false;
         const nextBindings = staleBindings ? { ...staleBindings } : undefined;
-        for (const targets of plan.claims.values()) {
+        for (const targets of safeClaims.values()) {
             for (const newId of targets) {
                 prior.add(newId);
                 if (nextBindings) {

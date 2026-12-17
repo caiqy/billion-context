@@ -1803,3 +1803,84 @@ test("P1-E: compress caches intact originals from ctx.compressMessages even when
         "cached blockContents.full must NOT store emergency-truncated text from ctx.messages",
     );
 });
+
+test("P0-2: reconcileFoldCoverage repair/warn/off differential — repair must NEVER steal distinct reminted _1 instances into old block coverage", () => {
+    const core = createCore();
+    const cfg = defaultConfig(200_000);
+    const runScenario = (mode: "repair" | "warn" | "off") => {
+        const session = getSession(`p02-diff-${mode}-${Date.now()}`);
+        const oldContents = Array.from({ length: 8 }, (_, i) => ({
+            role: i % 2 === 0 ? "user" : "model",
+            parts: [{ text: `old-covered-turn-${i}: shared substantive payload segment ${i}` }],
+        }));
+        const newerContents = Array.from({ length: 12 }, (_, i) => ({
+            role: i % 2 === 0 ? "user" : "model",
+            parts: [{ text: `newer-history-turn-${i}: distinct live work after b1` }],
+        }));
+        const { msgs: baseMsgs } = googleToCore({ contents: [...oldContents, ...newerContents] } as never);
+        const oldIds = baseMsgs.slice(0, 8).map((m) => m.id);
+        session.state.blocks.push({
+            blockId: "b1",
+            runId: "r1",
+            tier: 1,
+            summary: "summary of 8 old messages",
+            directMessageIds: [...oldIds],
+            directBlockIds: [],
+            effectiveMessageIds: [...oldIds],
+            compressedTokens: 800,
+            createdAt: 1,
+            survivedCount: 0,
+            generation: "young",
+            active: true,
+        });
+
+        // Turn 1: full history (seeds anchors/backbone and lastPassIds).
+        reconcileFoldCoverage(session, baseMsgs, { mode });
+        const t1 = core.processTurn({ messages: baseMsgs, state: session.state, config: cfg, tokenCount: 2000 });
+        session.state = t1.state;
+
+        // Turn 2: first 2 old messages remain, other 6 temporarily absent.
+        const { msgs: turn2Msgs } = googleToCore({ contents: [...oldContents.slice(0, 2), ...newerContents] } as never);
+        reconcileFoldCoverage(session, turn2Msgs, { mode });
+        const t2 = core.processTurn({ messages: turn2Msgs, state: session.state, config: cfg, tokenCount: 2000 });
+        session.state = t2.state;
+
+        // Turn 3: 6 legitimate new messages with same content reappear AFTER the 12 newer messages.
+        const dupSix = oldContents.slice(2);
+        const { msgs: turn3Msgs } = googleToCore({
+            contents: [...oldContents.slice(0, 2), ...newerContents, ...dupSix],
+        } as never);
+        reconcileFoldCoverage(session, turn3Msgs, { mode });
+        const t3 = core.processTurn({ messages: turn3Msgs, state: session.state, config: cfg, tokenCount: 2000 });
+        session.state = t3.state;
+
+        // Turn 4: append normal Q&A after the 6 reminted messages.
+        const { msgs: turn4Msgs } = googleToCore({
+            contents: [
+                ...oldContents.slice(0, 2),
+                ...newerContents,
+                ...dupSix,
+                { role: "user", parts: [{ text: "appended follow-up question" }] },
+                { role: "model", parts: [{ text: "appended follow-up answer" }] },
+            ],
+        } as never);
+        reconcileFoldCoverage(session, turn4Msgs, { mode });
+        const t4 = core.processTurn({ messages: turn4Msgs, state: session.state, config: cfg, tokenCount: 2000 });
+        session.state = t4.state;
+
+        const visibleNew = t4.messages.filter((m) => (m.text ?? "").includes("old-covered-turn-") && !m.text?.includes("old-covered-turn-0") && !m.text?.includes("old-covered-turn-1"));
+        const b1 = session.state.blocks.find((b) => b.blockId === "b1")!;
+        return {
+            visibleNewCount: visibleNew.length,
+            b1HasRemintedId: b1.effectiveMessageIds.some((id) => /_\d+$/.test(id)),
+        };
+    };
+
+    const repairRes = runScenario("repair");
+    const warnRes = runScenario("warn");
+    const offRes = runScenario("off");
+    assert.equal(repairRes.visibleNewCount, 6, "repair mode must keep all 6 legitimate reminted messages visible on Turn 4");
+    assert.equal(warnRes.visibleNewCount, 6);
+    assert.equal(offRes.visibleNewCount, 6);
+    assert.equal(repairRes.b1HasRemintedId, false, "repair mode must NEVER rewrite old b1 coverage onto reminted _1 ids");
+});
