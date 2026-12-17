@@ -3,6 +3,8 @@ export {
   remintCoveredLiveIds,
   remintCoveredLiveIdsWithBindings,
   applyRemintBindings,
+  collectRemintTargets,
+  isSameRemintRoot,
 } from "./instance-reid.js";
 export type { RemintResult } from "./instance-reid.js";
 export { createCore } from "./compress.js";

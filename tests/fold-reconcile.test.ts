@@ -1936,3 +1936,48 @@ test("R4 P1-5: claims blocked by protectedRemintTargets report unmatched/0 claim
     assert.equal(guarded.state.lastPassIds, undefined, "blocked claims must NEVER mutate lastPassIds from undefined to []");
     assert.deepEqual(guarded.state.blocks[0]!.effectiveMessageIds, [m2.id], "b1 coverage must stay untouched");
 });
+
+test("R6-04 (P1-2): repair mode protects ALL primary and secondary remintMultiBindings targets (A_1, A_2, A_3)", () => {
+    const msgs: CoreMessage[] = Array.from({ length: 12 }, (_, i) => ({
+        id: `h_00000000000002${String(i).padStart(2, "0")}`,
+        role: i % 2 === 0 ? "user" : "assistant",
+        contentType: "text",
+        text: i === 2
+            ? "folded multi target payload unique phrase gamma delta"
+            : `anchor slot ${i} unique phrase token_${i}_omega`,
+    }));
+    const m2 = msgs[2]!;
+    for (const suffix of ["_1", "_2", "_3"]) {
+        const s = getSession(`r6-04-${suffix}-${Date.now()}`);
+        s.state.blocks.push({
+            blockId: "b1",
+            runId: "r1",
+            tier: 1,
+            directMessageIds: [m2.id],
+            directBlockIds: [],
+            effectiveMessageIds: [m2.id],
+            summary: "summary b1",
+            compressedTokens: 20,
+            createdAt: 1,
+            survivedCount: 0,
+            generation: "young",
+            active: true,
+        });
+        reconcileFoldCoverage(s, msgs, { mode: "repair" });
+        s.state.lastPassIds = undefined;
+        s.state.remintBindings = { [m2.id]: `${m2.id}_1` };
+        s.state.remintMultiBindings = {
+            [m2.id]: [`${m2.id}_1`, `${m2.id}_2`, `${m2.id}_3`],
+        };
+        const remintedWire: CoreMessage[] = [
+            ...msgs.slice(0, 2),
+            { ...m2, id: `${m2.id}${suffix}` },
+            ...msgs.slice(3),
+        ];
+        const res = reconcileFoldCoverage(s, remintedWire, { mode: "repair" });
+        assert.equal(res.claims, 0, `target ${suffix} must have 0 claims in repair mode`);
+        assert.equal(res.kind, "unmatched", `target ${suffix} must report unmatched, not reanchored`);
+        assert.equal(s.state.lastPassIds, undefined, `target ${suffix} must not mutate lastPassIds`);
+        assert.deepEqual(s.state.blocks[0]!.effectiveMessageIds, [m2.id], `target ${suffix} must keep b1 coverage on original bare id`);
+    }
+});

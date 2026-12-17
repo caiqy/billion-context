@@ -19,6 +19,46 @@ function clusterRoot(id: string): string | null {
   return m ? `h_${m[1]}` : null;
 }
 
+/** Shared root-family predicate (P2-2): returns true iff `source` and `target`
+ *  belong to the exact same content-hash cluster root (or identical non-hash
+ *  base), rejecting malformed cross-root bindings like `A -> B`. */
+export function isSameRemintRoot(source: string, target: string): boolean {
+  const sb = baseIdOf(source);
+  const tb = baseIdOf(target);
+  const sr = clusterRoot(sb);
+  const tr = clusterRoot(tb);
+  if (sr !== null || tr !== null) return sr !== null && sr === tr;
+  return sb === tb;
+}
+
+/** Enumerate ALL established remint target base IDs (P1-2 / R6-04): covers BOTH
+ *  primary `state.remintBindings` targets (`A_1`) AND all secondary
+ *  `state.remintMultiBindings` targets (`A_2`, `A_3`, ...), so fold-reconcile
+ *  and downstream consumers never let `repair` claim any reminted instance. */
+export function collectRemintTargets(
+  state: Pick<CompressionState, "remintBindings" | "remintMultiBindings">,
+): ReadonlySet<string> {
+  const targets = new Set<string>();
+  if (state.remintBindings) {
+    for (const target of Object.values(state.remintBindings)) {
+      if (typeof target === "string" && target.length > 0) {
+        targets.add(baseIdOf(target));
+      }
+    }
+  }
+  if (state.remintMultiBindings) {
+    for (const list of Object.values(state.remintMultiBindings)) {
+      if (!Array.isArray(list)) continue;
+      for (const target of list) {
+        if (typeof target === "string" && target.length > 0) {
+          targets.add(baseIdOf(target));
+        }
+      }
+    }
+  }
+  return targets;
+}
+
 function bindingsSignature(
   bindings: Record<string, string>,
   multiBindings?: Record<string, string[]>,
@@ -144,6 +184,35 @@ function partitionLogicalInstances(
     }
   }
   return instances;
+}
+
+/** Count logical occurrences per `rawBase` in an ordered ID sequence (such as
+ *  `state.lastPassIds`) using the exact same grouping rule as
+ *  `partitionLogicalInstances` (P1-3 / R6-05): ensures asymmetric multipart
+ *  occurrences (`[A]` vs `[A, A#p1]`) consume one whole logical prior instance
+ *  instead of leaving a dangling `#p1` count that swallows a fresh duplicate. */
+function countLogicalInstancesByBase(ids: readonly string[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  const openByRawBase = new Map<string, { seenTails: Set<string>; lastIdx: number }>();
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i]!;
+    const rawBase = baseIdOf(id);
+    const hash = id.indexOf("#");
+    const tail = hash > 0 ? id.slice(hash) : "";
+    const existing = openByRawBase.get(rawBase);
+    const startsNewInstance =
+      existing === undefined ||
+      existing.seenTails.has(tail) ||
+      (tail === "" && existing.lastIdx !== i - 1);
+    if (startsNewInstance) {
+      counts.set(rawBase, (counts.get(rawBase) ?? 0) + 1);
+      openByRawBase.set(rawBase, { seenTails: new Set([tail]), lastIdx: i });
+    } else {
+      existing.seenTails.add(tail);
+      existing.lastIdx = i;
+    }
+  }
+  return counts;
 }
 
 function isProvenanceVerified(
@@ -867,8 +936,7 @@ export function applyRemintBindings(
 
   const presentBases = new Set<string>();
   const pinnedBases = new Set<string>();
-  const exactIdLastIndex = new Map<string, number>();
-  const exactIdCounts = new Map<string, number>();
+  const idxsByRawBase = new Map<string, number[]>();
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i]!;
     const b = baseIdOf(m.id);
@@ -876,44 +944,58 @@ export function applyRemintBindings(
     if (RESOLVED_MESSAGE_SIG.get(m) === sig) {
       pinnedBases.add(b);
     }
-    exactIdLastIndex.set(m.id, i);
-    exactIdCounts.set(m.id, (exactIdCounts.get(m.id) ?? 0) + 1);
+    const list = idxsByRawBase.get(b);
+    if (list) list.push(i);
+    else idxsByRawBase.set(b, [i]);
   }
 
   const movable = computeMovableBindingKeys(bindings, presentBases, pinnedBases);
 
-  // P1-B / P1-C: resolve multi-occurrence targets per LogicalInstance when
-  // `state.remintMultiBindings` records >= 2 occurrences for a movable rawBase.
-  const multiTargetByIndex = new Map<number, string>();
-  if (multiBindings) {
-    const idxsByRawBase = new Map<string, number[]>();
-    for (let i = 0; i < messages.length; i++) {
-      const rb = baseIdOf(messages[i]!.id);
-      if (!Object.prototype.hasOwnProperty.call(multiBindings, rb)) continue;
-      if (!movable.has(rb)) continue;
-      const list = idxsByRawBase.get(rb);
-      if (list) list.push(i);
-      else idxsByRawBase.set(rb, [i]);
-    }
-    for (const [rb, idxs] of idxsByRawBase) {
-      const targets = multiBindings[rb];
-      if (!targets || targets.length < 2) continue;
-      const insts = partitionLogicalInstances(messages, idxs).filter(
-        (inst) => !inst.indices.some((idx) => RESOLVED_MESSAGE_SIG.get(messages[idx]!) === sig),
+  // P1-B / P1-C / P1-3 (R6-06): resolve BOTH single-target AND multi-target
+  // projections strictly per `LogicalInstance` (using `partitionLogicalInstances`),
+  // eliminating per-full-id `#pN` divergence between `applyRemintBindings` and
+  // `remintCoveredLiveIdsWithBindings`.
+  const targetByIndex = new Map<number, string>();
+  for (const [rb, idxs] of idxsByRawBase) {
+    const primaryTarget = bindings[rb];
+    if (!primaryTarget || primaryTarget === rb) continue;
+    const multiTargets = multiBindings?.[rb];
+    const hasMulti = Array.isArray(multiTargets) && multiTargets.length >= 2;
+    if (!hasMulti && !movable.has(rb)) continue;
+
+    const unpinnedInsts = partitionLogicalInstances(messages, idxs).filter(
+      (inst) => !inst.indices.some((idx) => RESOLVED_MESSAGE_SIG.get(messages[idx]!) === sig),
+    );
+    if (unpinnedInsts.length === 0) continue;
+
+    if (hasMulti) {
+      // P1-3C: filter out targets already seated by a non-moving or pinned
+      // instance (e.g. cloned `A_2` in `[U, A_2, A, A, X]` under `A -> [A_1, A_2, A_3]`)
+      // so seated targets stay in place while remaining occurrences claim the
+      // open slots (`[U, A_2, A_1, A_3, X]`), matching `processTurn` 1:1.
+      const availableTargets = multiTargets.filter(
+        (t) =>
+          t !== rb &&
+          !pinnedBases.has(t) &&
+          (!presentBases.has(t) || movable.has(t)),
       );
-      if (insts.length < 2) continue;
-      const canUseAll = targets.every(
-        (t) => !pinnedBases.has(t) && (!presentBases.has(t) || movable.has(t)),
-      );
-      if (!canUseAll) continue;
-      const assignCount = Math.min(insts.length, targets.length);
-      const startInst = insts.length - assignCount;
+      if (availableTargets.length === 0) continue;
+      const assignCount = Math.min(unpinnedInsts.length, availableTargets.length);
+      const startInst = unpinnedInsts.length - assignCount;
       for (let k = 0; k < assignCount; k++) {
-        const inst = insts[startInst + k]!;
-        const target = targets[k]!;
+        const inst = unpinnedInsts[startInst + k]!;
+        const target = availableTargets[k]!;
         for (const idx of inst.indices) {
-          multiTargetByIndex.set(idx, target);
+          targetByIndex.set(idx, target);
         }
+      }
+    } else {
+      // Single-target binding: keep earlier historical prefix occurrences (with
+      // ALL of their `#pN` parts!) bare, and project ONLY the trailing
+      // unpinned `LogicalInstance` onto `primaryTarget`.
+      const trailing = unpinnedInsts[unpinnedInsts.length - 1]!;
+      for (const idx of trailing.indices) {
+        targetByIndex.set(idx, primaryTarget);
       }
     }
   }
@@ -923,14 +1005,7 @@ export function applyRemintBindings(
   const finalOccupiedFullIds = new Set<string>();
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i]!;
-    const rawBase = baseIdOf(m.id);
-    const isPinned = RESOLVED_MESSAGE_SIG.get(m) === sig;
-    const isMultiAssigned = multiTargetByIndex.has(i);
-    const isPrefixDuplicate =
-      !isMultiAssigned &&
-      (exactIdCounts.get(m.id) ?? 0) > 1 &&
-      exactIdLastIndex.get(m.id) !== i;
-    if (isPinned || (!isMultiAssigned && (isPrefixDuplicate || !movable.has(rawBase)))) {
+    if (!targetByIndex.has(i)) {
       finalOccupiedFullIds.add(m.id);
     }
   }
@@ -938,27 +1013,8 @@ export function applyRemintBindings(
   let changed = false;
   const touched = new Set<number>();
   const out = messages.map((m, idx) => {
-    if (RESOLVED_MESSAGE_SIG.get(m) === sig) return m;
-    const rawBase = baseIdOf(m.id);
-    const multiTarget = multiTargetByIndex.get(idx);
-    let targetBase: string | undefined;
-    if (multiTarget !== undefined) {
-      targetBase = multiTarget;
-    } else {
-      if (!movable.has(rawBase)) return m;
-      targetBase = bindings[rawBase];
-      if (!targetBase || targetBase === rawBase) return m;
-      // P1-A / P1-3: when the exact same raw id appears multiple times (e.g.
-      // historical prefix echo(es) + trailing live duplicate `[A, A, A]`) and
-      // no multi-binding exists, keep earlier occurrences bare and project only
-      // the trailing occurrence.
-      if (
-        (exactIdCounts.get(m.id) ?? 0) > 1 &&
-        exactIdLastIndex.get(m.id) !== idx
-      ) {
-        return m;
-      }
-    }
+    const targetBase = targetByIndex.get(idx);
+    if (targetBase === undefined) return m;
     const hash = m.id.indexOf("#");
     const tail = hash > 0 ? m.id.slice(hash) : "";
     const projectedId = `${targetBase}${tail}`;
@@ -1019,10 +1075,9 @@ export function remintCoveredLiveIdsWithBindings(
     return { messages, bindings: undefined, multiBindings: undefined, provenance: undefined };
   }
   const prior = new Set(state.lastPassIds ?? []);
-  const priorCounts = new Map<string, number>();
-  for (const id of state.lastPassIds ?? []) {
-    priorCounts.set(id, (priorCounts.get(id) ?? 0) + 1);
-  }
+  const priorInstanceCountsByBase = countLogicalInstancesByBase(
+    state.lastPassIds ?? [],
+  );
   const priorBases = new Set((state.lastPassIds ?? []).map(baseIdOf));
   const { echoedIndices, selfHealIndices } = collectHistoricalEchoIndices(
     messages,
@@ -1444,17 +1499,51 @@ export function remintCoveredLiveIdsWithBindings(
           }
         }
 
+        // P1-3C: pre-seat cloned non-key secondary multi-binding targets (e.g.
+        // `structuredClone([A_2])` mixed with bare `A, A` under `A -> [A_1, A_2, A_3]`)
+        // BEFORE building `multiQueueByRawBase`, so already-resolved targets
+        // stay seated in place instead of being displaced to `A_4`, matching
+        // `applyRemintBindings` 1:1.
+        if (alignedTargetByRawBase === null && prevMultiBindings) {
+          const prevMultiTargetSet = new Set<string>();
+          for (const [rb] of prevGroupBindings) {
+            const mt = prevMultiBindings[rb];
+            if (mt && mt.length >= 2) {
+              for (const t of mt) prevMultiTargetSet.add(t);
+            }
+          }
+          if (prevMultiTargetSet.size > 0) {
+            for (const inst of instances) {
+              if (inst.indices.some((idx) => boundIndices.has(idx))) continue;
+              if (
+                prevMultiTargetSet.has(inst.rawBase) &&
+                !prevKeys.has(inst.rawBase) &&
+                !coveredBases.has(inst.rawBase)
+              ) {
+                usedTargets.add(inst.rawBase);
+                for (const idx of inst.indices) {
+                  boundIndices.add(idx);
+                  usedFullIds.add(messages[idx]!.id);
+                }
+              }
+            }
+          }
+        }
+
         // Build per-rawBase multi-occurrence target queues when Pass A has
-        // persisted >= 2 targets for `rawBase` (P1-C: zero oscillation on
-        // `[U, A, A#p1, A, A#p1, X]` and `[A, A, A]` across turns & reloads).
+        // persisted >= 2 targets for `rawBase` (P1-C / P1-3C: zero oscillation
+        // and symmetric seated-target skipping on mixed cloned subsets).
         const multiQueueByRawBase = new Map<string, string[]>();
         const multiCursorByRawBase = new Map<string, number>();
         if (alignedTargetByRawBase === null && prevMultiBindings) {
           for (const [rb] of prevGroupBindings) {
             const mt = prevMultiBindings[rb];
             if (mt && mt.length >= 2 && !passASeatedBlocked.has(rb)) {
-              multiQueueByRawBase.set(rb, mt);
-              multiCursorByRawBase.set(rb, 0);
+              const available = mt.filter((t) => !usedTargets.has(t));
+              if (available.length > 0) {
+                multiQueueByRawBase.set(rb, available);
+                multiCursorByRawBase.set(rb, 0);
+              }
             }
           }
         }
@@ -1568,24 +1657,22 @@ export function remintCoveredLiveIdsWithBindings(
       liveIds.add(baseIdOf(next[i]!.id));
     }
 
-    // Per-id prior occurrence budget: if `lastPassIds` held 1 occurrence of
-    // `A` and the incoming pass contains `[A, A#p1, A, A#p1]`, instance #0
-    // consumes the 1 prior budget (keeping `[A, A#p1]` unified) while
-    // instance #1 cleanly mints `[A_1, A_1#p1]`.
-    const remainingPrior = new Map<string, number>();
-    for (const i of idxs) {
-      const id = messages[i]!.id;
-      if (!remainingPrior.has(id)) {
-        const c = priorCounts.get(id) ?? 0;
-        if (c > 0) remainingPrior.set(id, c);
+    // Per-rawBase LOGICAL-INSTANCE prior budget (P1-3 / R6-05):
+    // `lastPassIds` is partitioned into logical instances identically to
+    // incoming `messages`. Consuming one prior instance on an echoed/prior-held
+    // occurrence `[A]` spends the entire `[A, A#p1]` prior occurrence so a
+    // brand-new `[A, A#p1]` duplicate later in the same turn is NEVER swallowed
+    // by a leftover `#p1` count.
+    const remainingPriorInstances = new Map<string, number>();
+    for (const inst of instances) {
+      if (!remainingPriorInstances.has(inst.rawBase)) {
+        const c = priorInstanceCountsByBase.get(inst.rawBase) ?? 0;
+        if (c > 0) remainingPriorInstances.set(inst.rawBase, c);
       }
     }
     const consumePriorBudget = (inst: LogicalInstance): void => {
-      for (const idx of inst.indices) {
-        const id = messages[idx]!.id;
-        const c = remainingPrior.get(id) ?? 0;
-        if (c > 0) remainingPrior.set(id, c - 1);
-      }
+      const c = remainingPriorInstances.get(inst.rawBase) ?? 0;
+      if (c > 0) remainingPriorInstances.set(inst.rawBase, c - 1);
     };
 
     let k = 1;
@@ -1596,9 +1683,9 @@ export function remintCoveredLiveIdsWithBindings(
       const displacedByBinding = usedTargets.has(rawBase);
       if (!displacedByBinding) {
         const anyEchoed = inst.indices.some((idx) => echoedIndices.has(idx));
-        // P1-C: an echoed historical instance STILL consumes its `remainingPrior`
-        // quota so a brand-new duplicate of the same multipart message later in
-        // the SAME turn is NOT swallowed by the echoed copy's unused prior quota!
+        // P1-C / R6-05: an echoed historical instance STILL consumes its whole
+        // logical-instance prior quota so a brand-new duplicate (even with
+        // different `#pN` shape) later in the SAME turn is never swallowed!
         if (anyEchoed) {
           consumePriorBudget(inst);
           continue;
@@ -1612,9 +1699,7 @@ export function remintCoveredLiveIdsWithBindings(
           }
         }
 
-        const heldByPrior = inst.indices.some(
-          (idx) => (remainingPrior.get(messages[idx]!.id) ?? 0) > 0,
-        );
+        const heldByPrior = (remainingPriorInstances.get(rawBase) ?? 0) > 0;
         if (heldByPrior) {
           consumePriorBudget(inst);
           continue;

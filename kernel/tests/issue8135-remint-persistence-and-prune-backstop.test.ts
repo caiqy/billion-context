@@ -2184,4 +2184,106 @@ describe("issue #8135: remint persistence across turns & prune signed-lead backs
     assert.equal(out[N - 1]!.id, `${HASH_A}_${N}`);
     assert.ok(elapsedMs < 250, `4,000-link chain projection took ${elapsedMs.toFixed(1)}ms (expected O(N) < 250ms)`);
   });
+
+  it("R6-05 / R6-06 / P1-3: asymmetric multipart occurrences, Cartesian product shapes, and cloned multi-target subsets match 1:1 between processTurn and applyRemintBindings", () => {
+    const core = createCore();
+    const cfg = defaultConfig(200_000);
+    const makeParts = (base: string, shape: 0 | 1 | 2, label: string): CoreMessage[] => {
+      const out: CoreMessage[] = [
+        { id: base, role: "assistant", contentType: "text", text: `${label}-head` },
+      ];
+      if (shape >= 1) {
+        out.push({ id: `${base}#p1`, role: "assistant", contentType: "tool-call", text: `${label}-p1` });
+      }
+      if (shape >= 2) {
+        out.push({ id: `${base}#p2`, role: "assistant", contentType: "tool-call", text: `${label}-p2` });
+      }
+      return out;
+    };
+
+    // R6-05 + R6-06 + full 3x3 Cartesian product of {A, A+A#p1, A+A#p1+A#p2} x {A, A+A#p1, A+A#p1+A#p2}:
+    for (const oldShape of [0, 1, 2] as const) {
+      for (const newShape of [0, 1, 2] as const) {
+        const st = createInitialState();
+        const coveredIds = makeParts(HASH_A, Math.max(oldShape, 1) as 0 | 1 | 2, "cov").map((m) => m.id);
+        st.blocks.push(activeBlock("b1", coveredIds));
+        st.lastPassIds = [USER0, ...coveredIds, HASH_B];
+        const inbound: CoreMessage[] = [
+          user(USER0, "open"),
+          ...makeParts(HASH_A, oldShape, "old"),
+          user(HASH_B, "mid"),
+          ...makeParts(HASH_A, newShape, "new"),
+          user(HASH_C, "end"),
+        ];
+        const res = core.processTurn({ messages: inbound, state: st, config: cfg, tokenCount: 800 });
+        const expectedNewIds = makeParts(`${HASH_A}_1`, newShape, "new").map((m) => m.id);
+        const expectedResolved = [
+          USER0,
+          ...makeParts(HASH_A, oldShape, "old").map((m) => m.id),
+          HASH_B,
+          ...expectedNewIds,
+          HASH_C,
+        ];
+        assert.deepEqual(
+          res.resolvedOriginalMessages!.map((m) => m.id),
+          expectedResolved,
+          `shape (${oldShape} -> ${newShape}): processTurn must mint entire new occurrence and keep old occurrence bare`,
+        );
+        // R6-06: applyRemintBindings on raw inbound MUST agree 1:1 with processTurn!
+        assert.deepEqual(
+          applyRemintBindings(inbound, res.state).map((m) => m.id),
+          expectedResolved,
+          `shape (${oldShape} -> ${newShape}): applyRemintBindings must match processTurn 1:1`,
+        );
+        // New occurrence parts must ALL remain visible on wire after pruning b1!
+        for (const id of expectedNewIds) {
+          assert.ok(
+            res.messages.some((m) => m.id === id),
+            `shape (${oldShape} -> ${newShape}): new part ${id} must remain visible on wire`,
+          );
+        }
+      }
+    }
+
+    // P1-3C: cloned multi-binding target mixed with bare occurrences `[U, A_2, A, A, X]`
+    // under `A -> [A_1, A_2, A_3]` keeps `A_2` seated (never shifts to `A_4`) and agrees
+    // 1:1 between `applyRemintBindings` and `processTurn`!
+    const multiState = createInitialState();
+    multiState.blocks.push(activeBlock("b1", [HASH_A]));
+    multiState.remintBindings = { [HASH_A]: `${HASH_A}_1` };
+    multiState.remintMultiBindings = {
+      [HASH_A]: [`${HASH_A}_1`, `${HASH_A}_2`, `${HASH_A}_3`],
+    };
+    multiState.remintProvenance = { [HASH_A]: `v:${HASH_A}_1` };
+    multiState.lastPassIds = [USER0, `${HASH_A}_1`, `${HASH_A}_2`, `${HASH_A}_3`, HASH_B];
+    const clonedMixed: CoreMessage[] = structuredClone([
+      user(USER0, "u"),
+      user(`${HASH_A}_2`, "already-second"),
+      user(HASH_A, "bare-first"),
+      user(HASH_A, "bare-second"),
+      user(HASH_B, "x"),
+    ]);
+    const expectedMixed = [USER0, `${HASH_A}_2`, `${HASH_A}_1`, `${HASH_A}_3`, HASH_B];
+    assert.deepEqual(
+      applyRemintBindings(clonedMixed, multiState).map((m) => m.id),
+      expectedMixed,
+      "applyRemintBindings must keep cloned A_2 seated and assign [A_1, A_3] to bare copies",
+    );
+    const turnedMixed = core.processTurn({
+      messages: structuredClone(clonedMixed),
+      state: multiState,
+      config: cfg,
+      tokenCount: 800,
+    });
+    assert.deepEqual(
+      turnedMixed.resolvedOriginalMessages!.map((m) => m.id),
+      expectedMixed,
+      "processTurn must keep cloned A_2 seated (no drift to A_4) and match applyRemintBindings",
+    );
+    assert.deepEqual(
+      applyRemintBindings(structuredClone(clonedMixed), turnedMixed.state).map((m) => m.id),
+      expectedMixed,
+      "applyRemintBindings with post-turn state must stay 1:1 identical",
+    );
+  });
 });

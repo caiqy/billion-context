@@ -72,7 +72,7 @@ import type { SqliteDatabase } from "./driver.js";
 import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, type EgressViewRow } from "./egress-state.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
 import { egressUsageForkCopy, egressUsageForkCopyPrefix } from "./egress-usage.js";
-import { baseIdOf, type CompressionState, type CompressionBlock } from "acp-kernel";
+import { baseIdOf, isSameRemintRoot, type CompressionState, type CompressionBlock } from "acp-kernel";
 
 /**
  * The bounded kstate residual (D4): the CompressionState fields that are NOT
@@ -118,9 +118,12 @@ function sanitizeRemintBindings(
             : undefined;
     const filterByLive = liveTargets !== undefined && liveTargets.size > 0;
     const out: Record<string, string> = {};
+    const claimedTargets = new Set<string>();
     for (const [k, v] of entries) {
         if (typeof v !== "string" || v.length === 0 || v === k) continue;
+        if (!isSameRemintRoot(k, v)) continue;
         const tb = baseIdOf(v);
+        if (claimedTargets.has(tb)) continue;
         if (filterByLive && !liveTargets.has(tb)) {
             const dormantAttested =
                 nonRetiredBlockSources !== undefined &&
@@ -129,6 +132,7 @@ function sanitizeRemintBindings(
             if (!dormantAttested) continue;
         }
         out[k] = v;
+        claimedTargets.add(tb);
     }
     return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -171,20 +175,34 @@ function sanitizeRemintMultiBindings(
 ): Record<string, string[]> | undefined {
     if (!keptBindings || !raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
     const filterByLive = liveTargets !== undefined && liveTargets.size > 0;
+    // P2-2: enforce global target uniqueness across ALL kept primary bindings
+    // and multi-binding secondary slots, same content-hash root per slot, and
+    // head === primary alignment so malformed/cross-root sidecars like
+    // `{ A: ["A_1", "B"] }` can never pass sanitization or forge duplicate IDs.
+    const claimedTargets = new Set<string>();
+    for (const v of Object.values(keptBindings)) claimedTargets.add(baseIdOf(v));
     const out: Record<string, string[]> = {};
     for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
         if (!Array.isArray(v) || v.length < 2) continue;
         const primary = keptBindings[k];
         if (primary === undefined) continue;
+        const primaryBase = baseIdOf(primary);
+        if (typeof v[0] !== "string" || baseIdOf(v[0]) !== primaryBase) continue;
         const dormantOk =
             nonRetiredBlockSources !== undefined &&
             nonRetiredBlockSources.has(baseIdOf(k)) &&
-            isProvenanceAttestedFor(keptProvenance?.[k], baseIdOf(primary));
-        const keptTargets: string[] = [];
-        for (const item of v) {
+            isProvenanceAttestedFor(keptProvenance?.[k], primaryBase);
+        const keptTargets: string[] = [primary];
+        const seenInList = new Set<string>([primaryBase]);
+        for (let idx = 1; idx < v.length; idx++) {
+            const item = v[idx];
             if (typeof item !== "string" || item.length === 0 || item === k) continue;
+            if (!isSameRemintRoot(k, item)) continue;
             const tb = baseIdOf(item);
+            if (seenInList.has(tb) || claimedTargets.has(tb)) continue;
             if (filterByLive && !liveTargets.has(tb) && !dormantOk) continue;
+            seenInList.add(tb);
+            claimedTargets.add(tb);
             keptTargets.push(item);
         }
         if (keptTargets.length >= 2) out[k] = keptTargets;
@@ -812,9 +830,12 @@ export function rebuildEgressKstateOverlay(
             }
             const validated: Record<string, string> = {};
             const validatedProv: Record<string, string> = {};
+            const claimedTargets = new Set<string>();
             for (const [k, v] of Object.entries(rawBindings as Record<string, unknown>)) {
                 if (typeof v !== "string" || v.length === 0 || v === k) continue;
+                if (!isSameRemintRoot(k, v)) continue;
                 const tb = baseIdOf(v);
+                if (claimedTargets.has(tb)) continue;
                 const provEntry = rawProv?.[k];
                 const attested = isProvenanceAttestedFor(provEntry, tb);
                 const isLive = validTargets.has(tb);
@@ -825,6 +846,7 @@ export function rebuildEgressKstateOverlay(
                     nonRetiredBlockSources.has(baseIdOf(k));
                 if (!isLive && !isDormant) continue;
                 validated[k] = v;
+                claimedTargets.add(tb);
                 if (attested) validatedProv[k] = provEntry;
             }
             const keptBindings = Object.keys(validated).length > 0 ? validated : undefined;

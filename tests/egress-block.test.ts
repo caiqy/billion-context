@@ -766,6 +766,23 @@ test("R5 P0-A: FULL(394) -> SHORT(2-msg) -> SQLite reload -> FULL preserves all 
             undefined,
             "absent binding without attested provenance must NOT be resurrected on cold reload",
         );
+
+        // 5. P2-2 negative control: cross-root / malformed secondary multi-binding target (`A -> [A_1, B]`)
+        // MUST be rejected by overlay sanitization even when A's source block is live and `v:A_1` is attested!
+        const replayWithCrossRoot = {
+            blocks: egressBlockReplay(H.db, S, maxBlockSeq).blocks,
+            kstate: JSON.stringify({
+                remintBindings: { [baseIds[0]!]: `${baseIds[0]!}_1` },
+                remintProvenance: { [baseIds[0]!]: `v:${baseIds[0]!}_1` },
+                remintMultiBindings: { [baseIds[0]!]: [`${baseIds[0]!}_1`, baseIds[1]!] },
+            }),
+        };
+        const crossRootOverlay = rebuildEgressKstateOverlay(replayWithCrossRoot, viewAfterShort);
+        assert.equal(
+            crossRootOverlay["remintMultiBindings"],
+            undefined,
+            "P2-2: cross-root secondary target B in remintMultiBindings[A] must be rejected",
+        );
     } finally { close(H); }
 });
 

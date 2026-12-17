@@ -131,7 +131,7 @@
 //   "warn"   — compute + log only, no rewrite.
 //   "repair" — rewrite block ids (default).
 import { createHash } from "node:crypto";
-import { applyRemintBindings, baseIdOf, defaultCountTokens, type CoreMessage } from "acp-kernel";
+import { applyRemintBindings, baseIdOf, collectRemintTargets, defaultCountTokens, type CoreMessage } from "acp-kernel";
 import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 // Deep kernel import (same convention as src/storage/ingest.ts): the thinking
 // forms live in ONE place — kernel/src/wire/demoted-thinking.ts FORMS.
@@ -2040,31 +2040,24 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     }
 
     const plan = planReconciliation(oldOrder, anchors, msgs, covered, positions, new Set(Object.keys(expected)));
-    // P0-2 / P1-5: reject any drift claim targeting an established remint target
-    // (`h_..._1`) BEFORE coverage accounting, anchor refresh, return verdict
-    // (`reanchored`), and `lastPassIds` mutation — so blocked claims never report
-    // false `reanchored` or mutate `lastPassIds: undefined -> []`.
-    const staleBindings = (session.state as { remintBindings?: Record<string, string> })?.remintBindings;
-    if (staleBindings && plan.claims.size > 0) {
-        const protectedRemintTargets = new Set<string>();
-        for (const target of Object.values(staleBindings)) {
-            if (typeof target === "string" && target.length > 0) {
-                protectedRemintTargets.add(baseIdOf(target));
-            }
-        }
-        if (protectedRemintTargets.size > 0) {
-            const unmatchedSet = new Set(plan.unmatched);
-            for (const [oldId, targets] of [...plan.claims.entries()]) {
-                const kept = targets.filter((newId) => !protectedRemintTargets.has(baseIdOf(newId)));
-                if (kept.length === 0) {
-                    plan.claims.delete(oldId);
-                    if (!unmatchedSet.has(oldId)) {
-                        plan.unmatched.push(oldId);
-                        unmatchedSet.add(oldId);
-                    }
-                } else if (kept.length !== targets.length) {
-                    plan.claims.set(oldId, kept);
+    // P0-2 / P1-5 / P1-2 (R6-04): reject any drift claim targeting ANY
+    // established remint target across BOTH `remintBindings` (`A_1`) AND
+    // `remintMultiBindings` (`A_2`, `A_3`, ...) BEFORE coverage accounting,
+    // anchor refresh, return verdict (`reanchored`), and `lastPassIds` mutation.
+    const staleBindings = session.state?.remintBindings;
+    const protectedRemintTargets = session.state ? collectRemintTargets(session.state) : undefined;
+    if (protectedRemintTargets && protectedRemintTargets.size > 0 && plan.claims.size > 0) {
+        const unmatchedSet = new Set(plan.unmatched);
+        for (const [oldId, targets] of [...plan.claims.entries()]) {
+            const kept = targets.filter((newId) => !protectedRemintTargets.has(baseIdOf(newId)));
+            if (kept.length === 0) {
+                plan.claims.delete(oldId);
+                if (!unmatchedSet.has(oldId)) {
+                    plan.unmatched.push(oldId);
+                    unmatchedSet.add(oldId);
                 }
+            } else if (kept.length !== targets.length) {
+                plan.claims.set(oldId, kept);
             }
         }
     }
@@ -2661,23 +2654,43 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         // covered. From this pass on the kernel maintains lastPassIds itself.
         const prior = new Set(session.state?.lastPassIds ?? []);
         let bindingsChanged = false;
+        let multiChanged = false;
+        let provChanged = false;
         const nextBindings = staleBindings ? { ...staleBindings } : undefined;
+        const staleMulti = session.state?.remintMultiBindings;
+        const nextMulti = staleMulti ? { ...staleMulti } : undefined;
+        const staleProv = session.state?.remintProvenance;
+        const nextProv = staleProv ? { ...staleProv } : undefined;
         for (const targets of plan.claims.values()) {
             for (const newId of targets) {
                 prior.add(newId);
-                if (nextBindings) {
-                    const base = baseIdOf(newId);
-                    if (Object.prototype.hasOwnProperty.call(nextBindings, base)) {
-                        delete nextBindings[base];
-                        bindingsChanged = true;
-                    }
+                const base = baseIdOf(newId);
+                if (nextBindings && Object.prototype.hasOwnProperty.call(nextBindings, base)) {
+                    delete nextBindings[base];
+                    bindingsChanged = true;
+                }
+                if (nextMulti && Object.prototype.hasOwnProperty.call(nextMulti, base)) {
+                    delete nextMulti[base];
+                    multiChanged = true;
+                }
+                if (nextProv && Object.prototype.hasOwnProperty.call(nextProv, base)) {
+                    delete nextProv[base];
+                    provChanged = true;
                 }
             }
         }
         (session.state as { lastPassIds?: string[] }).lastPassIds = [...prior];
         if (bindingsChanged && nextBindings) {
-            (session.state as { remintBindings?: Record<string, string> }).remintBindings =
+            session.state.remintBindings =
                 Object.keys(nextBindings).length > 0 ? nextBindings : undefined;
+        }
+        if (multiChanged && nextMulti) {
+            session.state.remintMultiBindings =
+                Object.keys(nextMulti).length > 0 ? nextMulti : undefined;
+        }
+        if (provChanged && nextProv) {
+            session.state.remintProvenance =
+                Object.keys(nextProv).length > 0 ? nextProv : undefined;
         }
     }
 
