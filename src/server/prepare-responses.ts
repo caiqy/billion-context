@@ -508,6 +508,7 @@ export async function prepareResponses(
         } else {
             renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
         }
+        const snapshotReplaced = renderMsgs !== msgs;
         // #7439 follow-up (C6), re-cut 2026-11-29: LIVE RID STAMP (system
         // row = sentinel rid 0; live and cold rebuild are one number space).
         // Same reference when off.
@@ -624,8 +625,8 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // so the model-visible ref == the recorded flow rid.
         const turn = core.planTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags, contentStore: contentStoreOf(session) });
         session.state = turn.state;
-        resolvedOriginalMessages = renderMsgs === msgs
-            ? (turn.resolvedOriginalMessages ?? originalMessages)
+        resolvedOriginalMessages = !snapshotReplaced
+            ? (turn.resolvedOriginalMessages ?? renderMsgs)
             : applyRemintBindings(originalMessages, turn.state);
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
         if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);

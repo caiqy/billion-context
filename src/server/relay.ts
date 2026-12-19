@@ -2900,7 +2900,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     // Records from this loop round (acp_loop_* namespace) ride on top
                     // so the model still sees its own compress call + result.
                     const turn = core.processTurn({
-                        messages: prepared.originalMessages,
+                        messages: prepared.resolvedOriginalMessages ?? prepared.originalMessages,
                         state: prepared.session.state,
                         config: loopConfig,
                         // #1492 doctrine (secondary processTurn feeds): the round-2

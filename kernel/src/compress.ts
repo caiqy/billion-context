@@ -1265,6 +1265,10 @@ export function createCore(ports: Ports = {}): CompressionCore {
     const ccrEffect = result.effects.ccr as CcrEffect | undefined;
     return {
       messages: result.messages,
+      resolvedOriginalMessages:
+        result.effects.postRemintMessages ??
+        result.effects.originalMessages ??
+        input.messages,
       state,
       nudge: result.effects.nudge,
       terminalEscape: result.effects.terminalEscape,

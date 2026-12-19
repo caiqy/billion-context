@@ -441,6 +441,7 @@ export async function prepareAnthropic(
         // client's bytes. No-op when the lane is inactive/degraded; the
         // reconcile call below still observes the CLIENT view.
         let renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
+        const snapshotReplaced = renderMsgs !== msgs;
         // #7439 follow-up (C6), re-cut 2026-11-29: LIVE RID STAMP — the
         // outbound messages carry the exact numbers the egress log will give
         // their rows (system row = sentinel rid 0; live and cold rebuild are
@@ -572,8 +573,8 @@ export async function prepareAnthropic(
         nudgeStampsBefore = nudgeStampsOf(session);
         const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags: renderStrategy, contentStore: contentStoreOf(session) });
         session.state = turn.state;
-        resolvedOriginalMessages = renderMsgs === msgs
-            ? (turn.resolvedOriginalMessages ?? originalMessages)
+        resolvedOriginalMessages = !snapshotReplaced
+            ? (turn.resolvedOriginalMessages ?? renderMsgs)
             : applyRemintBindings(originalMessages, turn.state);
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
         if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
