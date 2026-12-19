@@ -4,6 +4,9 @@ import { once } from "node:events";
 import test from "node:test";
 
 process.env.NODE_ENV = "test";
+// Uses SessionStore({ enabled: false }) (no egress op-log store); upstream #8898
+// faults acp_flow placeholders when egressPlaneOn is true without a store.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";

@@ -41,6 +41,8 @@
 | `v1internal` 将 `custom_agent` 纳入主循环管理 | PR `#8186`（Issue `#8184`） | `src/v1internal.ts` | 官方合入 `#8186` |
 | 带签名普通文本跨 HTTP 历史回放防 `<acp>` 标签改写、防截断与旧 latch 回放保护（`signedTextVerbatim`；注：`#6842` 续传主体已由上游 `016669765` 覆盖，本地保留独有跨请求重放防护与回归） | Issue `#6842` / KDD `#10` | `kernel/src/types.ts`, `kernel/src/wire/google.ts`, `kernel/src/render-refs.ts`, `kernel/src/truncate-tools.ts`, `kernel/src/compress.ts`, `kernel/src/view-latch.ts`, `tests/issue6842-google-signed-ordinary-text.test.ts` | 官方在 `googleToCore` / `render-refs` / `truncate-tools` / `compress` / `view-latch` 覆盖带签名普通文本跨 HTTP 防改写后全量退役 |
 | `v1internal` 后台 `checkpoint` 超窗截断（含统一 part-aware 计量、非相邻 `O(P)` 多 part 混合尾指令保文与多轮巨型 anchor 救尾；Fork 显式例外：单条不可缩减巨型后台 `checkpoint` 保留 `#6457 C` 本地 413 `v1internal_side_request_payload_too_large` 守卫，独立于主循环 KDD `#19`） | PR `#6586`（Issue `#6457`） | `src/v1internal.ts`, `src/server/handle.ts` | 官方合入 `#6586` 或等效侧请求保护（核对 `functionResponse.response.data` 统一计量、非相邻多 part 混合尾指令救尾与多轮巨型 anchor 救尾，覆盖即退役） |
+| `finalizeTurn` 改走 `runPipeline` 以通过 `verif-subset-guard`（上游 `#8886` 遗漏） | 上游 `#8886`（`1eb1ffa69`） | `kernel/src/compress.ts` | 官方将 `finalizeTurn` 改走 `runPipeline` 或在 `verif/exceptions.ts` 显式豁免后退役 |
+| 无 egress store 测试显式设 `BILI_ROLLOUT_EGRESS_PLANE=0`（上游 `#8898` 遗漏） | 上游 `#8898`（`1eb1ffa69`） | `tests/wire-contract.test.ts`, `tests/issue6963-v1internal-continuation.test.ts` | 官方更新 `tests/wire-contract.test.ts` 的 store/env 配置后移除 `wire-contract.test.ts` 补丁 |
 | 内核本地版本同步 | — | `kernel/package.json`, `kernel/package-lock.json`, `package-lock.json` | 当上述所有 `kernel/src/**` 本地补丁均已退役时同步移除 |
 
 > 每次跟进官方后，必须同步更新上表，删除已退役条目，并记录新引入的本地临时补丁。

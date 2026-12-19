@@ -1294,42 +1294,34 @@ export function createCore(ports: Ports = {}): CompressionCore {
     // re-stamp). assignRefs keeps every existing ref (existing → continue) and
     // only numbers rows that arrive new this turn — via their ledgerSeq, so
     // ref == ledgerSeq == recorded rid. Turn separators are skipped (no ref).
-    io = assignRefsNode.run(io, ctx);
-    // #8878: CCR second pass. New tool results only got refs above, so store +
-    // placeholder them THIS turn. Master stored same-turn because assignRefs
-    // ran before ccrStore; the two-phase split would otherwise ship the full
-    // text for one turn, then flip it to a placeholder next turn (a prompt
-    // leak + a prefix-cache-breaking byte flip). storeLargeResults is
-    // idempotent (a whole-body placeholder carrying its own ref is skipped),
-    // so planTurn's earlier pass over already-stored rows is a no-op here.
-    io = ccrStoreNode.run(io, ctx);
-    // #8878: recommendation/nudge/emergency-truncate run HERE, after assignRefs
-    // minted refs for this turn's new rows, so the compressible ranges include
-    // them. In planTurn — before any ref existed — every new row was an unrefed
-    // hard gap, which dropped a whole advertised range and skewed the nudge
-    // tiers the model sees (recommend.ts treats an unrefed message as a hard
-    // gap). Order matches buildNodes: ccr-store → recommend → nudge (reads
-    // recommendation) → emergency-truncate, all before tag rendering. They
-    // screen on this final view (the array applyCompression will run on), which
-    // is exactly what #3236 asks screening to judge on.
-    io = createRecommendNode(warn).run(io, ctx);
-    io = nudgeNode.run(io, ctx);
-    io = emergencyTruncateNode.run(io, ctx);
+    // CCR second pass stores + placeholders new tool results THIS turn (idempotent).
+    // Recommendation/nudge/emergency-truncate run AFTER assignRefs so new rows
+    // are included in compressible ranges (#8878). Route through runPipeline
+    // (same as processTurn/planTurn) so verif-subset-guard stays clean.
     const strategy: RenderStrategy = input.renderTags ?? "all";
-    if (strategy !== "none") {
-      io = createRenderRefsNode(strategy, { timestamps: timestampsOn }).run(
-        io,
-        ctx,
-      );
-    }
-    const ccrEffect = io.effects.ccr as CcrEffect | undefined;
+    const baseNodes: PipelineNode[] = [
+      assignRefsNode,
+      ccrStoreNode,
+      createRecommendNode(warn),
+      nudgeNode,
+      emergencyTruncateNode,
+    ];
+    const nodes: PipelineNode[] =
+      strategy === "none"
+        ? baseNodes
+        : [
+            ...baseNodes,
+            createRenderRefsNode(strategy, { timestamps: timestampsOn }),
+          ];
+    const result = runPipeline(nodes, io, ctx);
+    const ccrEffect = result.effects.ccr as CcrEffect | undefined;
     return {
-      messages: io.messages,
-      state: io.state,
+      messages: result.messages,
+      state: result.state,
       contentStore: ccrEffect?.store ?? contentStore,
-      nudge: io.effects.nudge,
-      terminalEscape: io.effects.terminalEscape,
-      truncationSkipped: io.effects.truncationSkipped,
+      nudge: result.effects.nudge,
+      terminalEscape: result.effects.terminalEscape,
+      truncationSkipped: result.effects.truncationSkipped,
     };
   }
 

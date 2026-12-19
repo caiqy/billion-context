@@ -25,6 +25,9 @@ import { emitStreamError } from "../src/stream-error.ts";
 import { validateResponsesContentIndex } from "./wire-contract-fakes.ts";
 
 process.env.NODE_ENV = "test";
+// Uses SessionStore({ enabled: false }) (no egress op-log store); upstream #8898
+// faults acp_flow placeholders when egressPlaneOn is true without a store.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 import * as K from "acp-kernel";
 import { defaultConfig } from "acp-kernel";

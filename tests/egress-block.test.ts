@@ -922,6 +922,9 @@ test("R6-08 (P2-1): normal recordEgressTurn enforces dual-clock baseBlockSeq gua
             const blockSeq1 = store.egressBlockMaxSeq(sid);
             assert.equal(flowWm, 1);
             assert.equal(blockSeq1, 1);
+            // #8856: recordEgressTurn stamps the citation tag into recorded bytes on insert.
+            // Subsequent idless echoes carry the stamped row (matching resolveEgressAuthority).
+            const conv1Echo = [JSON.parse(view1[0]!.bytes) as { id: string; role: "user"; contentType: "text"; text: string }];
 
             // Turn 2: concurrent K writer clears remintBindings under the SAME flow_op_seq=1 (advancing block clock to 2).
             const state2 = createInitialState();
@@ -933,7 +936,7 @@ test("R6-08 (P2-1): normal recordEgressTurn enforces dual-clock baseBlockSeq gua
                 prev: view1,
                 baseSeq: flowWm,
                 baseBlockSeq: blockSeq1,
-                conversation: conv1,
+                conversation: conv1Echo,
                 systemText: undefined,
                 nowMs: 2_000,
                 blockLedger: { state: state2, blockContents: new Map() },
@@ -952,7 +955,7 @@ test("R6-08 (P2-1): normal recordEgressTurn enforces dual-clock baseBlockSeq gua
                     baseSeq: flowWm,
                     baseBlockSeq: blockSeq1, // stale: block log is already at 2!
                     conversation: [
-                        ...conv1,
+                        ...conv1Echo,
                         { id: rawB, role: "assistant" as const, contentType: "text" as const, text: "must roll back" },
                     ],
                     systemText: undefined,
@@ -973,7 +976,7 @@ test("R6-08 (P2-1): normal recordEgressTurn enforces dual-clock baseBlockSeq gua
                 prev: view1,
                 baseSeq: flowWm,
                 baseBlockSeq: 2,
-                conversation: conv1,
+                conversation: conv1Echo,
                 systemText: undefined,
                 nowMs: 4_000,
                 blockLedger: { state: state1, blockContents: new Map() },
